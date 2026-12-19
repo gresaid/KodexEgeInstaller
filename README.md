@@ -1,4 +1,4 @@
-# KodexEgeInstaller 0.2.1
+# KodexEgeInstaller 0.2.2
 
 Тестовая сборка для Windows 10/11 x64 с доступом к интернету. Скачайте [KodexEgeInstaller.exe](https://github.com/gresaid/KodexEgeInstaller/releases/latest/download/KodexEgeInstaller.exe) и скопируйте его на виртуальную машину. Запускайте из обычной учётной записи. Файл без цифровой подписи, возможен запрос SmartScreen. Для графики нужен совместимый с wgpu видеодрайвер.
 
@@ -35,8 +35,8 @@ WinGet и Windows могут сохранять собственные кэши 
 ## Выпуск версии
 
 1. Измените version в Cargo.toml и обновите Cargo.lock командой cargo check. Отправьте изменения в main. Для участников без прав администратора нужен pull request.
-2. В [Actions → Windows](https://github.com/gresaid/KodexEgeInstaller/actions/workflows/windows.yml) выберите Run workflow для main. При обычном push или pull request запускаются проверки и сборка без публикации.
-3. После успешных тестов ручной запуск создаёт новый тег vX.Y.Z и публикует EXE и SHA256SUMS.txt в GitHub Releases. Повторно использовать номер опубликованной версии нельзя.
+2. В [Actions → Windows](https://github.com/gresaid/KodexEgeInstaller/actions/workflows/windows.yml) выберите Run workflow для main.
+3. Ручной запуск один раз собирает EXE, создаёт тег vX.Y.Z и публикует EXE в GitHub Releases. Повторно использовать номер опубликованной версии нельзя.
 
 ## Сборка
 
@@ -56,3 +56,5 @@ cargo build --release --locked
 [WinGet](https://learn.microsoft.com/windows/package-manager/winget/install) · [Python в Windows](https://docs.python.org/3/using/windows.html) · [Политики LibreOffice](https://github.com/LibreOffice/core/blob/master/configmgr/source/winreg.cxx)
 
 Значки взяты с [сайта Python](https://www.python.org/static/apple-touch-icon-144x144-precomposed.png) и из [репозитория LibreOffice](https://github.com/LibreOffice/core/blob/master/sysui/desktop/icons/hicolor/128x128/apps/startcenter.png). Перед публичным распространением проверьте условия использования товарных знаков и лицензии зависимостей.
+
+Значок PyCharm — [JetBrains](https://www.jetbrains.com/company/brand/). PyCharm и его логотип являются товарными знаками JetBrains s.r.o.

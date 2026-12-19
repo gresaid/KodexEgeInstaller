@@ -76,6 +76,7 @@ pub struct App {
     updates: crate::updates::Updates,
     log: Option<std::path::PathBuf>,
     worker: crate::worker::Worker,
+    app_icon: Option<TextureHandle>,
     cards: [Card; Program::ALL.len()],
     busy: bool,
     running: bool,
@@ -135,10 +136,14 @@ impl App {
                 Program::Python,
                 texture(ctx, "python", include_bytes!("../assets/python.png")),
             ),
-            Card::new(Program::PyCharm, None),
+            Card::new(
+                Program::PyCharm,
+                texture(ctx, "pycharm", include_bytes!("../assets/pycharm.png")),
+            ),
         ];
         Self {
             worker: crate::worker::start(ctx.clone()),
+            app_icon: texture(ctx, "app", include_bytes!("../assets/app.ico")),
             updates: crate::updates::Updates::new(ctx),
             cards,
             busy: true,
@@ -368,7 +373,7 @@ impl App {
                         muted(ui, format!("Доступная версия: {latest}"));
                     }
                     if card.selected {
-                        ui.separator();
+                        let mut show_update = false;
                         if card.update_available() {
                             let latest = card.latest.as_deref().unwrap_or_default();
                             let same_branch = card.program != Program::Python
@@ -376,15 +381,20 @@ impl App {
                                     .installed
                                     .iter()
                                     .any(|v| v.split('.').take(2).eq(latest.split('.').take(2)));
-                            let (action, label) = if same_branch {
-                                (Action::Update, "Обновить до доступной версии")
-                            } else {
-                                (Action::Install, "Установить новую ветку рядом")
-                            };
                             if card.action != Action::Reinstall {
-                                card.action = action;
+                                card.action = if same_branch {
+                                    Action::Update
+                                } else {
+                                    Action::Install
+                                };
                             }
-                            ui.radio_value(&mut card.action, action, label);
+                            show_update = same_branch;
+                        }
+                        if show_update || card.program == Program::Office {
+                            ui.separator();
+                        }
+                        if show_update {
+                            ui.radio_value(&mut card.action, Action::Update, "Обновить до доступной версии");
                         }
                         if card.program == Program::Office {
                             ui.radio_value(&mut card.action, Action::Reinstall, "Переустановить")
@@ -442,19 +452,17 @@ impl eframe::App for App {
                     ui.disable();
                 }
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 10, accent());
-                    ui.painter().text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "K",
-                        egui::FontId::proportional(23.0),
-                        Color32::WHITE,
-                    );
+                    if let Some(icon) = &self.app_icon {
+                        ui.add(egui::Image::new((icon.id(), egui::vec2(38.0, 38.0))));
+                    }
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Установка программ").size(23.0).strong());
-                        muted(ui, "Подготовка к ЕГЭ по информатике");
+                        ui.horizontal_wrapped(|ui| {
+                            muted(ui, "Подготовка к ЕГЭ по информатике");
+                            if ui.link("Канал в Telegram").clicked() {
+                                crate::open("https://t.me/infocodex".as_ref());
+                            }
+                        });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         self.updates.version(ui)

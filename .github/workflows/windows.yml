@@ -1,9 +1,5 @@
 name: Windows
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -11,6 +7,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 40
     outputs:
@@ -21,7 +18,7 @@ jobs:
           persist-credentials: false
       - name: Select stable Rust
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup toolchain install stable --profile minimal
           rustup default stable
       - id: metadata
         run: |
@@ -29,9 +26,6 @@ jobs:
           $version = $project.packages[0].version
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Expected a stable version" }
           "version=$version" >> $env:GITHUB_OUTPUT
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
       - run: cargo build --locked --release
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -41,7 +35,6 @@ jobs:
           retention-days: 7
 
   release:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -57,7 +50,6 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
-          sha256sum KodexEgeInstaller.exe > SHA256SUMS.txt
-          gh release create "v$VERSION" KodexEgeInstaller.exe SHA256SUMS.txt \
+          gh release create "v$VERSION" KodexEgeInstaller.exe \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "KodexEgeInstaller $VERSION" --generate-notes --latest

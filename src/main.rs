@@ -78,9 +78,10 @@ fn no_log_by_default() {
 fn main() -> eframe::Result {
     let log = init_log(std::env::args_os().skip(1).any(|arg| arg == "--log"));
     tracing::info!("KodexEgeInstaller {}", env!("CARGO_PKG_VERSION"));
+    let window_size = [706., 680.];
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([706., 680.])
-        .with_min_inner_size([500., 450.]);
+        .with_inner_size(window_size)
+        .with_min_inner_size(window_size);
     if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/app.ico")) {
         let img = icon.into_rgba8();
         viewport = viewport.with_icon(egui::IconData {
