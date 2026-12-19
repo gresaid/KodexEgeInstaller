@@ -278,13 +278,17 @@ pub fn install(job: &Job) -> Result<String, String> {
         Program::Office => {
             cmd.args([
                 "--custom",
-                "ISCHECKFORPRODUCTUPDATES=0 CREATEDESKTOPLINK=0 REBOOT=ReallySuppress",
+                concat!(
+                    "ISCHECKFORPRODUCTUPDATES=0 CREATEDESKTOPLINK=0 REBOOT=ReallySuppress ",
+                    "SELECT_WORD=1 SELECT_EXCEL=1 ",
+                    "REMOVE=gm_p_Impress,gm_p_Draw,gm_p_Base,gm_p_Math",
+                ),
             ]);
         }
         Program::Python => {
             // Python.Python.3.* packages use the traditional CPython installer.
             // The Python install manager has a different package ID.
-            cmd.args(["--scope", "user", "--custom", "InstallAllUsers=0 InstallLauncherAllUsers=0 PrependPath=1 Include_pip=1 Include_tcltk=1 Include_doc=0 Include_test=0 AssociateFiles=1"]);
+            cmd.args(["--scope", "user", "--custom", "InstallAllUsers=0 InstallLauncherAllUsers=0 PrependPath=1 Include_pip=1 Include_tcltk=1 Include_doc=1 Include_test=0 AssociateFiles=1"]);
         }
     }
     tracing::info!(package = %id, version = %job.version, action = verb, "Запуск WinGet");
