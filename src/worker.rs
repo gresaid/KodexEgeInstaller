@@ -29,7 +29,7 @@ fn scan(repair: bool, emit: &impl Fn(Event)) {
         emit(Event::EnvironmentError(can_repair, error));
         return;
     }
-    for program in [Program::Office, Program::Python] {
+    for program in Program::ALL {
         match packages::detect(program) {
             Err(e) => emit(Event::Detected(program, vec![], Err(e))),
             Ok(installed) => {
@@ -108,7 +108,7 @@ mod tests {
     fn queue_continues_after_error_but_honours_cancellation() {
         for stop in [false, true] {
             let cancel = AtomicBool::new(false);
-            let jobs = [Program::Office, Program::Python].map(|program| Job {
+            let jobs = Program::ALL.map(|program| Job {
                 program,
                 version: "1.0".into(),
                 action: crate::Action::Install,
@@ -125,8 +125,8 @@ mod tests {
                     Err(Failure::Installer("test".into()))
                 },
             );
-            assert_eq!(count.get(), if stop { 1 } else { 2 });
-            assert_eq!(results.get(), 2);
+            assert_eq!(count.get(), if stop { 1 } else { Program::ALL.len() });
+            assert_eq!(results.get(), Program::ALL.len());
         }
     }
 }

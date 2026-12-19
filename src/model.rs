@@ -2,6 +2,10 @@
 pub enum Program {
     Office,
     Python,
+    PyCharm,
+}
+impl Program {
+    pub const ALL: [Self; 3] = [Self::Office, Self::Python, Self::PyCharm];
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {

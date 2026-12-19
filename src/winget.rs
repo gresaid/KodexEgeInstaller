@@ -2,6 +2,7 @@ use crate::{Action, Job, Program};
 use std::process::{Command, Output};
 
 const OFFICE_ID: &str = "TheDocumentFoundation.LibreOffice";
+const PYCHARM_ID: &str = "JetBrains.PyCharm.Community";
 
 fn command(name: &str) -> Command {
     let path = match name {
@@ -200,6 +201,7 @@ fn compatible(id: &str, version: &str) -> Result<bool, String> {
 pub fn latest(program: Program) -> Result<String, String> {
     let ids = match program {
         Program::Office => vec![OFFICE_ID.to_owned()],
+        Program::PyCharm => vec![PYCHARM_ID.to_owned()],
         Program::Python => {
             let o = run(winget().args([
                 "search",
@@ -219,6 +221,10 @@ pub fn latest(program: Program) -> Result<String, String> {
     for id in ids {
         let versions = show_versions(&id)?;
         for version in versions {
+            if program == Program::PyCharm && !version.starts_with("2025.2.") && version != "2025.2"
+            {
+                continue;
+            }
             if program == Program::Python
                 && !version.starts_with(&format!("{}.", id.trim_start_matches("Python.Python.")))
             {
@@ -237,6 +243,8 @@ fn package_id(program: Program, version: &str) -> Result<String, String> {
     let parts = numeric_version(version).ok_or("Некорректная версия пакета.")?;
     match program {
         Program::Office => Ok(OFFICE_ID.to_owned()),
+        Program::PyCharm if parts.starts_with(&[2025, 2]) => Ok(PYCHARM_ID.to_owned()),
+        Program::PyCharm => Err("Поддерживается только PyCharm Community 2025.2.".into()),
         Program::Python if parts.len() >= 3 && parts[0] == 3 && parts[1] < 16 => {
             Ok(format!("Python.Python.{}.{}", parts[0], parts[1]))
         }
@@ -248,10 +256,34 @@ fn package_id(program: Program, version: &str) -> Result<String, String> {
 
 /// Run one package operation. Active installers are allowed to finish normally.
 pub fn install(job: &Job) -> Result<String, String> {
-    if matches!(job.action, Action::Reinstall) {
-        return Err("Переустановка через WinGet не подтверждена для этого установщика. Система не изменена.".into());
-    }
     let id = package_id(job.program, &job.version)?;
+    let reinstall = job.action == Action::Reinstall;
+    if reinstall {
+        if job.program != Program::Office {
+            return Err("Переустановка доступна только для LibreOffice.".into());
+        }
+        if !compatible(&id, &job.version)? {
+            return Err("Установщик целевой версии LibreOffice недоступен.".into());
+        }
+        tracing::info!(package = %id, "Удаление пакета через WinGet");
+        let output = run(winget().args([
+            "uninstall",
+            "--id",
+            &id,
+            "--exact",
+            "--source",
+            "winget",
+            "--silent",
+            "--disable-interactivity",
+            "--accept-source-agreements",
+        ]))?;
+        if !output.status.success() {
+            return Err(format!(
+                "Не удалось удалить LibreOffice. {}",
+                failure(&output)
+            ));
+        }
+    }
     let verb = if matches!(job.action, Action::Update) {
         "upgrade"
     } else {
@@ -274,6 +306,7 @@ pub fn install(job: &Job) -> Result<String, String> {
         "--accept-source-agreements",
         "--accept-package-agreements",
     ]);
+    let pycharm_config;
     match job.program {
         Program::Office => {
             cmd.args([
@@ -290,9 +323,32 @@ pub fn install(job: &Job) -> Result<String, String> {
             // The Python install manager has a different package ID.
             cmd.args(["--scope", "user", "--custom", "InstallAllUsers=0 InstallLauncherAllUsers=0 PrependPath=1 Include_pip=1 Include_tcltk=1 Include_doc=1 Include_test=0 AssociateFiles=1"]);
         }
+        Program::PyCharm => {
+            pycharm_config = tempfile::tempdir()
+                .map_err(|e| format!("Не удалось создать каталог настроек PyCharm: {e}"))?;
+            let path = pycharm_config.path().join("silent.config");
+            std::fs::write(
+                &path,
+                "mode=user\r\nlauncher64=1\r\nupdatePATH=0\r\nupdateContextMenu=0\r\n.py=0\r\n",
+            )
+            .map_err(|e| format!("Не удалось записать настройки PyCharm: {e}"))?;
+            cmd.args([
+                "--scope",
+                "user",
+                "--custom",
+                &format!("/CONFIG=\"{}\"", path.display()),
+            ]);
+        }
     }
     tracing::info!(package = %id, version = %job.version, action = verb, "Запуск WinGet");
-    let o = run(&mut cmd)?;
+    let install_error = |error| {
+        if reinstall {
+            format!("Старый LibreOffice удалён. Новая установка не завершилась. {error}")
+        } else {
+            error
+        }
+    };
+    let o = run(&mut cmd).map_err(install_error)?;
     tracing::info!(package=%id,code=?o.status.code(),"WinGet завершён");
     if o.status.success() {
         Ok("Установщик завершил работу. Выполняется проверка.".into())
@@ -301,9 +357,9 @@ pub fn install(job: &Job) -> Result<String, String> {
         .code()
         .is_some_and(|v| matches!(v as u32, 0x800704C7 | 0x80070642))
     {
-        Err("Отменено пользователем или системой.".into())
+        Err(install_error("Отменено пользователем или системой.".into()))
     } else {
-        Err(format!("Ошибка WinGet. {}", failure(&o)))
+        Err(install_error(format!("Ошибка WinGet. {}", failure(&o))))
     }
 }
 

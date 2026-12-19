@@ -37,6 +37,7 @@ impl Card {
         match self.program {
             Program::Office => "LibreOffice",
             Program::Python => "Python",
+            Program::PyCharm => "PyCharm",
         }
     }
 
@@ -44,11 +45,20 @@ impl Card {
         match self.program {
             Program::Office => "Writer и Calc",
             Program::Python => "IDLE, pip и Tcl/Tk",
+            Program::PyCharm => "2025.2",
         }
     }
 
     fn can_select(&self) -> bool {
         self.latest.is_some() && self.error.is_none()
+    }
+
+    fn ready_to_run(&self) -> bool {
+        self.selected
+            && self.can_select()
+            && (self.installed.is_empty()
+                || self.update_available()
+                || (self.program == Program::Office && self.action == Action::Reinstall))
     }
 
     fn update_available(&self) -> bool {
@@ -66,7 +76,7 @@ pub struct App {
     updates: crate::updates::Updates,
     log: Option<std::path::PathBuf>,
     worker: crate::worker::Worker,
-    cards: [Card; 2],
+    cards: [Card; Program::ALL.len()],
     busy: bool,
     running: bool,
     completed: usize,
@@ -125,6 +135,7 @@ impl App {
                 Program::Python,
                 texture(ctx, "python", include_bytes!("../assets/python.png")),
             ),
+            Card::new(Program::PyCharm, None),
         ];
         Self {
             worker: crate::worker::start(ctx.clone()),
@@ -217,7 +228,7 @@ impl App {
         let jobs: Vec<_> = self
             .cards
             .iter()
-            .filter(|c| c.selected && c.can_select())
+            .filter(|c| c.ready_to_run())
             .filter_map(|c| {
                 Some(Job {
                     program: c.program,
@@ -295,7 +306,9 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let selectable = !busy
                             && card.can_select()
-                            && (card.installed.is_empty() || card.update_available());
+                            && (card.installed.is_empty()
+                                || card.update_available()
+                                || card.program == Program::Office);
                         if ui
                             .add_enabled(
                                 selectable,
@@ -343,22 +356,20 @@ impl App {
                                     .iter()
                                     .any(|v| v.split('.').take(2).eq(latest.split('.').take(2)));
                             let (action, label) = if same_branch {
-                                (Action::Update, "Обновить выбранную версию")
+                                (Action::Update, "Обновить до доступной версии")
                             } else {
                                 (Action::Install, "Установить новую ветку рядом")
                             };
-                            card.action = action;
+                            if card.action != Action::Reinstall {
+                                card.action = action;
+                            }
                             ui.radio_value(&mut card.action, action, label);
                         }
-                        ui.add_enabled(false, egui::RadioButton::new(false, "Переустановить"))
-                            .on_disabled_hover_text("Безопасная переустановка пока недоступна.");
+                        if card.program == Program::Office {
+                            ui.radio_value(&mut card.action, Action::Reinstall, "Переустановить")
+                                .on_hover_text("Удалить установленный LibreOffice и установить доступную версию.");
+                        }
                     }
-                }
-                if card.selected && card.program == Program::Office {
-                    muted(
-                        ui,
-                        "Попробуем отключить автообновления. Устанавливайте исправления вручную.",
-                    );
                 }
                 if let Some(result) = &card.result {
                     ui.separator();
@@ -482,7 +493,7 @@ impl eframe::App for App {
                             );
                             }
                         } else {
-                            let selected = self.cards.iter().any(|c| c.selected && c.can_select());
+                            let selected = self.cards.iter().any(Card::ready_to_run);
                             if ui
                                 .add_enabled(
                                     !self.busy && selected && self.environment.is_none(),

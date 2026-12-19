@@ -98,7 +98,12 @@ mod platform {
         Ok(found)
     }
 
-    fn office_installations() -> Result<Vec<(String, PathBuf)>, String> {
+    fn registered_installations(program: Program) -> Result<Vec<(String, PathBuf)>, String> {
+        let (name_prefix, executable_dir) = match program {
+            Program::Office => ("libreoffice", "program"),
+            Program::PyCharm => ("pycharm community edition", "bin"),
+            Program::Python => unreachable!("Python uses PythonCore registration"),
+        };
         let mut found = Vec::new();
         for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
@@ -122,20 +127,25 @@ mod platform {
                         Err(e) if e.kind() == ErrorKind::NotFound => continue,
                         Err(e) => return Err(format!("Ошибка чтения списка программ: {e}")),
                     };
-                    if !display.to_ascii_lowercase().starts_with("libreoffice")
-                        || display.to_ascii_lowercase().contains("help pack")
+                    let display_lower = display.to_ascii_lowercase();
+                    if !display_lower.starts_with(name_prefix)
+                        || (program == Program::Office && display_lower.contains("help pack"))
                     {
                         continue;
                     }
-                    let Some(version) =
+                    // PyCharm's DisplayVersion is the JetBrains build number.
+                    let version = if program == Program::PyCharm {
+                        numeric_version(display[name_prefix.len()..].trim())
+                    } else {
                         optional_string(&key, "DisplayVersion")?.and_then(|v| numeric_version(&v))
-                    else {
-                        return Err("Не удалось определить версию LibreOffice.".into());
+                    };
+                    let Some(version) = version else {
+                        return Err(format!("Не удалось определить версию {display}."));
                     };
                     let path = optional_string(&key, "InstallLocation")?
                         .map(PathBuf::from)
                         .unwrap_or_default()
-                        .join("program");
+                        .join(executable_dir);
                     found.push((version, path));
                 }
             }
@@ -146,7 +156,7 @@ mod platform {
     pub fn detect(program: Program) -> Result<Vec<String>, String> {
         let entries = match program {
             Program::Python => python_installations()?,
-            Program::Office => office_installations()?,
+            Program::Office | Program::PyCharm => registered_installations(program)?,
         };
         let versions: BTreeSet<_> = entries.into_iter().map(|(v, _)| v).collect();
         Ok(versions.into_iter().collect())
@@ -248,7 +258,7 @@ mod platform {
                 Ok(())
             }
             Program::Office => {
-                let (_, registered) = office_installations()?
+                let (_, registered) = registered_installations(job.program)?
                     .into_iter()
                     .find(|(v, _)| matches_version(v, &job.version))
                     .ok_or("Целевая версия LibreOffice отсутствует в реестре.")?;
@@ -267,6 +277,21 @@ mod platform {
                 policy?;
                 shortcuts?;
                 Err("Writer и Calc найдены, политика обновлений записана. Для подтверждения отключения обновлений требуется проверка после перезапуска LibreOffice.".into())
+            }
+            Program::PyCharm => {
+                let installed =
+                    registered_installations(job.program)?
+                        .into_iter()
+                        .any(|(version, dir)| {
+                            matches_version(&version, &job.version)
+                                && dir.is_absolute()
+                                && dir.join("pycharm64.exe").is_file()
+                        });
+                if installed {
+                    Ok(())
+                } else {
+                    Err("Не удалось подтвердить установку целевой версии PyCharm Community.".into())
+                }
             }
         }
     }

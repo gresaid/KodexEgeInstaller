@@ -79,7 +79,7 @@ fn main() -> eframe::Result {
     let log = init_log(std::env::args_os().skip(1).any(|arg| arg == "--log"));
     tracing::info!("KodexEgeInstaller {}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([620., 520.])
+        .with_inner_size([706., 680.])
         .with_min_inner_size([500., 450.]);
     if let Ok(icon) = image::load_from_memory(include_bytes!("../assets/app.ico")) {
         let img = icon.into_rgba8();
@@ -93,6 +93,7 @@ fn main() -> eframe::Result {
         "KodexEgeInstaller",
         eframe::NativeOptions {
             viewport,
+            centered: true,
             ..Default::default()
         },
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, log)))),
@@ -107,7 +108,7 @@ fn compares_numeric_components() {
 #[ignore = "requires a live WinGet source and an existing Windows profile"]
 fn live_detection() {
     winget::check().unwrap();
-    for p in [Program::Office, Program::Python] {
+    for p in Program::ALL {
         let local = packages::detect(p).unwrap();
         let latest = winget::latest(p).unwrap();
         println!("{p:?} {local:?} -> {latest}");
