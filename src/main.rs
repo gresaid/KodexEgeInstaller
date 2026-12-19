@@ -2,6 +2,7 @@
 mod app;
 mod model;
 mod packages;
+mod updates;
 mod winget;
 mod worker;
 use eframe::egui;

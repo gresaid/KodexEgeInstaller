@@ -63,6 +63,7 @@ impl Card {
 }
 
 pub struct App {
+    updates: crate::updates::Updates,
     log: Option<std::path::PathBuf>,
     worker: crate::worker::Worker,
     cards: [Card; 2],
@@ -127,6 +128,7 @@ impl App {
         ];
         Self {
             worker: crate::worker::start(ctx.clone()),
+            updates: crate::updates::Updates::new(ctx),
             cards,
             busy: true,
             running: false,
@@ -398,11 +400,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.events();
         let ctx = ui.ctx().clone();
+        let updating = self.updates.ui(&ctx, self.busy || self.confirm_repair);
         egui::Frame::new()
             .fill(ui.visuals().panel_fill)
             .inner_margin(20)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
+                if updating {
+                    ui.disable();
+                }
                 ui.horizontal(|ui| {
                     let (rect, _) =
                         ui.allocate_exact_size(egui::vec2(38.0, 38.0), egui::Sense::hover());
@@ -417,6 +423,9 @@ impl eframe::App for App {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("Установка программ").size(23.0).strong());
                         muted(ui, "Подготовка к ЕГЭ по информатике");
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.updates.version(ui)
                     });
                 });
                 ui.add_space(14.0);
@@ -490,6 +499,7 @@ impl eframe::App for App {
                                 .add_enabled(!self.busy, egui::Button::new("Проверить"))
                                 .clicked()
                             {
+                                self.updates.check(&ctx);
                                 self.scan();
                             }
                         }
