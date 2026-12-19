@@ -1,0 +1,22 @@
+[package]
+name = "kodex-ege-installer"
+version = "0.1.1"
+edition = "2024"
+autobins = false
+
+[[bin]]
+name = "KodexEgeInstaller"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts","wgpu"] }
+image = { version = "0.25.10", default-features = false, features = ["png","ico"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+thiserror = "2.0.21"
+winreg = "0.56.0"
+
+windows = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging","Win32_UI_Shell","Win32_Foundation","Win32_System_Com"] }
+
+[build-dependencies]
+winresource = "0.1.34"

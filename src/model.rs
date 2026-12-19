@@ -1,0 +1,30 @@
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Program {
+    Office,
+    Python,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Action {
+    Install,
+    Update,
+    Reinstall,
+}
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub program: Program,
+    pub version: String,
+    pub action: Action,
+}
+pub enum Command {
+    Scan,
+    Repair,
+    Run(Vec<Job>),
+}
+#[derive(Debug)]
+pub enum Event {
+    EnvironmentError(bool, String),                         // can repair
+    Detected(Program, Vec<String>, Result<String, String>), // installed, latest or error
+    Stage(Program, String),
+    Result(Program, Result<String, String>),
+    Done,
+}

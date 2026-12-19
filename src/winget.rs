@@ -1,0 +1,344 @@
+use crate::{Action, Job, Program};
+use std::process::{Command, Output};
+
+const OFFICE_ID: &str = "TheDocumentFoundation.LibreOffice";
+
+fn command(name: &str) -> Command {
+    let path = match name {
+        "winget.exe" => {
+            std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join(r"Microsoft\WindowsApps\winget.exe")
+        }
+        _ => crate::system_tool(name),
+    };
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
+
+fn run(cmd: &mut Command) -> Result<Output, String> {
+    cmd.output()
+        .map_err(|e| format!("Не удалось запустить процесс: {e}"))
+}
+
+fn output_text(output: &Output) -> String {
+    // WinGet writes UTF-8 when its output is redirected.
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn failure(output: &Output) -> String {
+    let code = output.status.code().map_or_else(
+        || "неизвестен".to_owned(),
+        |v| format!("0x{:08X}", v as u32),
+    );
+    let detail = match output.status.code().map(|v| v as u32) {
+        Some(0x8A150011) => "Контрольная сумма не совпала. Установка остановлена.",
+        Some(0x80070070 | 112) => "Освободите место на диске и повторите попытку.",
+        Some(0x80070BC2 | 3010) => "Требуется перезагрузка Windows. После неё повторите проверку.",
+        Some(0x8A150010) => "Нет подходящего установщика для этого компьютера.",
+        Some(0x80072EE7 | 0x80072EFD) => "Проверьте подключение к интернету.",
+        _ => "Проверьте доступность источника и повторите попытку.",
+    };
+    format!("{detail} Код {code}.")
+}
+
+fn winget() -> Command {
+    command("winget.exe")
+}
+
+/// Check the minimum supported OS build and whether WinGet starts.
+pub fn check() -> Result<(), (bool, String)> {
+    if !cfg!(windows) {
+        return Err((false, "Поддерживается только Windows 10 и 11 x64.".into()));
+    }
+    if std::env::consts::ARCH != "x86_64" {
+        return Err((false, "Требуется Windows x64.".into()));
+    }
+    let build = run(command("reg.exe").args([
+        "query",
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+        "/v",
+        "CurrentBuildNumber",
+    ]))
+    .ok()
+    .and_then(|o| {
+        output_text(&o)
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse::<u32>().ok())
+    });
+    match build {
+        Some(n) if n >= 17763 => {}
+        Some(_) => return Err((false, "Требуется Windows 10 версии 1809 или новее.".into())),
+        None => return Err((false, "Не удалось определить сборку Windows.".into())),
+    }
+    match run(winget().arg("--version")) {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err((true, format!("WinGet не запускается. {}", failure(&o)))),
+        Err(_) => Err((
+            true,
+            "WinGet отсутствует или не зарегистрирован. Требуется App Installer.".into(),
+        )),
+    }
+}
+
+/// Invoke Microsoft's repair mechanism after the user consents.
+pub fn repair() -> Result<(), String> {
+    let script = "$ErrorActionPreference='Stop'; Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force -AllowClobber; Import-Module Microsoft.WinGet.Client; Repair-WinGetPackageManager -Force";
+    let o =
+        run(command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]))?;
+    if !o.status.success() {
+        return Err(format!("Восстановление WinGet не удалось. {}", failure(&o)));
+    }
+    check().map_err(|(_, message)| message)
+}
+
+fn numeric_version(s: &str) -> Option<Vec<u32>> {
+    if !s.contains('.') || s.len() > 48 {
+        return None;
+    }
+    s.split('.')
+        .map(|part| {
+            if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+                None
+            } else {
+                part.parse::<u32>().ok()
+            }
+        })
+        .collect()
+}
+
+fn versions_from_show(text: &str) -> Vec<String> {
+    let mut versions: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| numeric_version(s).is_some())
+        .map(str::to_owned)
+        .collect();
+    versions.sort_by_key(|s| std::cmp::Reverse(numeric_version(s).unwrap_or_default()));
+    versions.dedup();
+    versions
+}
+
+fn python_ids(text: &str) -> Vec<String> {
+    let mut ids: Vec<_> = text
+        .split_whitespace()
+        .filter_map(|word| {
+            let suffix = word.strip_prefix("Python.Python.")?;
+            let n = numeric_version(suffix)?;
+            (n.len() == 2 && n[0] == 3).then(|| word.to_owned())
+        })
+        .collect();
+    ids.sort_by_key(|id| {
+        std::cmp::Reverse(
+            numeric_version(id.trim_start_matches("Python.Python.")).unwrap_or_default(),
+        )
+    });
+    ids.dedup();
+    ids
+}
+
+fn show_versions(id: &str) -> Result<Vec<String>, String> {
+    let o = run(winget().args([
+        "show",
+        "--id",
+        id,
+        "--exact",
+        "--source",
+        "winget",
+        "--versions",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]))?;
+    if !o.status.success() {
+        return Err(format!("Не удалось получить версии {id}. {}", failure(&o)));
+    }
+    Ok(versions_from_show(&output_text(&o)))
+}
+
+fn compatible(id: &str, version: &str) -> Result<bool, String> {
+    let mut cmd = winget();
+    cmd.args([
+        "show",
+        "--id",
+        id,
+        "--exact",
+        "--source",
+        "winget",
+        "--version",
+        version,
+        "--architecture",
+        "x64",
+        "--accept-source-agreements",
+        "--disable-interactivity",
+    ]);
+    if id.starts_with("Python.") {
+        cmd.args(["--scope", "user"]);
+    }
+    let o = run(&mut cmd)?;
+    if o.status.success() {
+        Ok(true)
+    } else if o
+        .status
+        .code()
+        .is_some_and(|code| code as u32 == 0x8A150010)
+    {
+        Ok(false)
+    } else {
+        Err(format!(
+            "Не удалось проверить совместимость {id}. {}",
+            failure(&o)
+        ))
+    }
+}
+
+/// Return the newest stable version for which WinGet selects an x64 installer.
+pub fn latest(program: Program) -> Result<String, String> {
+    let ids = match program {
+        Program::Office => vec![OFFICE_ID.to_owned()],
+        Program::Python => {
+            let o = run(winget().args([
+                "search",
+                "--id",
+                "Python.Python.3",
+                "--source",
+                "winget",
+                "--accept-source-agreements",
+                "--disable-interactivity",
+            ]))?;
+            if !o.status.success() {
+                return Err(format!("Не удалось найти ветки Python. {}", failure(&o)));
+            }
+            python_ids(&output_text(&o))
+        }
+    };
+    for id in ids {
+        let versions = show_versions(&id)?;
+        for version in versions {
+            if program == Program::Python
+                && !version.starts_with(&format!("{}.", id.trim_start_matches("Python.Python.")))
+            {
+                continue;
+            }
+            if compatible(&id, &version)? {
+                package_id(program, &version)?;
+                return Ok(version);
+            }
+        }
+    }
+    Err("Совместимый стабильный пакет x64 не найден. Проверьте интернет и источник WinGet.".into())
+}
+
+fn package_id(program: Program, version: &str) -> Result<String, String> {
+    let parts = numeric_version(version).ok_or("Некорректная версия пакета.")?;
+    match program {
+        Program::Office => Ok(OFFICE_ID.to_owned()),
+        Program::Python if parts.len() >= 3 && parts[0] == 3 && parts[1] < 16 => {
+            Ok(format!("Python.Python.{}.{}", parts[0], parts[1]))
+        }
+        Program::Python => {
+            Err("Эта ветка Python не поддерживается традиционным установщиком.".into())
+        }
+    }
+}
+
+/// Run one package operation. Active installers are allowed to finish normally.
+pub fn install(job: &Job) -> Result<String, String> {
+    if matches!(job.action, Action::Reinstall) {
+        return Err("Переустановка через WinGet не подтверждена для этого установщика. Система не изменена.".into());
+    }
+    let id = package_id(job.program, &job.version)?;
+    let verb = if matches!(job.action, Action::Update) {
+        "upgrade"
+    } else {
+        "install"
+    };
+    let mut cmd = winget();
+    cmd.args([
+        verb,
+        "--id",
+        &id,
+        "--exact",
+        "--source",
+        "winget",
+        "--version",
+        &job.version,
+        "--architecture",
+        "x64",
+        "--silent",
+        "--disable-interactivity",
+        "--accept-source-agreements",
+        "--accept-package-agreements",
+    ]);
+    match job.program {
+        Program::Office => {
+            cmd.args([
+                "--custom",
+                "ISCHECKFORPRODUCTUPDATES=0 CREATEDESKTOPLINK=0 REBOOT=ReallySuppress",
+            ]);
+        }
+        Program::Python => {
+            // Python.Python.3.* packages use the traditional CPython installer.
+            // The Python install manager has a different package ID.
+            cmd.args(["--scope", "user", "--custom", "InstallAllUsers=0 InstallLauncherAllUsers=0 PrependPath=1 Include_pip=1 Include_tcltk=1 Include_doc=0 Include_test=0 AssociateFiles=1"]);
+        }
+    }
+    tracing::info!(package = %id, version = %job.version, action = verb, "Запуск WinGet");
+    let o = run(&mut cmd)?;
+    tracing::info!(package=%id,code=?o.status.code(),"WinGet завершён");
+    if o.status.success() {
+        Ok("Установщик завершил работу. Выполняется проверка.".into())
+    } else if o
+        .status
+        .code()
+        .is_some_and(|v| matches!(v as u32, 0x800704C7 | 0x80070642))
+    {
+        Err("Отменено пользователем или системой.".into())
+    } else {
+        Err(format!("Ошибка WinGet. {}", failure(&o)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_sort_numerically_and_exclude_prereleases() {
+        assert_eq!(
+            versions_from_show("Version\n3.9.2\n3.14.1rc1\n3.13.10\n3.13.2\n"),
+            ["3.13.10", "3.13.2", "3.9.2"]
+        );
+    }
+
+    #[test]
+    fn python_ids_are_exact_and_sorted() {
+        assert_eq!(
+            python_ids(
+                "Python.Python.3.9 Python.Python.3.14 Python.Python.3.14-rc Python.Python.3.13"
+            ),
+            [
+                "Python.Python.3.14",
+                "Python.Python.3.13",
+                "Python.Python.3.9"
+            ]
+        );
+    }
+
+    #[test]
+    fn package_id_rejects_untrusted_version() {
+        assert!(package_id(Program::Python, "3.14.1 --force").is_err());
+    }
+
+    #[test]
+    fn python_id_uses_selected_branch() {
+        assert_eq!(
+            package_id(Program::Python, "3.14.1").as_deref(),
+            Ok("Python.Python.3.14")
+        );
+    }
+}
