@@ -274,6 +274,32 @@ fn accent() -> Color32 {
 
 impl App {
     fn draw_card(ui: &mut egui::Ui, card: &mut Card, busy: bool) {
+        let selectable = !busy
+            && card.can_select()
+            && (card.installed.is_empty()
+                || card.update_available()
+                || card.program == Program::Office);
+        let sense = if selectable {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let card_response = ui
+            .scope_builder(egui::UiBuilder::new().sense(sense), |ui| {
+                Self::draw_card_contents(ui, card, busy, selectable);
+            })
+            .response;
+        if selectable
+            && card_response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            card.selected = !card.selected;
+            card.choice = Some(card.selected);
+        }
+    }
+
+    fn draw_card_contents(ui: &mut egui::Ui, card: &mut Card, busy: bool, selectable: bool) {
         let selected = card.selected;
         let border = if selected {
             accent()
@@ -304,11 +330,6 @@ impl App {
                         muted(ui, card.description());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let selectable = !busy
-                            && card.can_select()
-                            && (card.installed.is_empty()
-                                || card.update_available()
-                                || card.program == Program::Office);
                         if ui
                             .add_enabled(
                                 selectable,
