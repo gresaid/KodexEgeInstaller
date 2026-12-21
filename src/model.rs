@@ -6,6 +6,14 @@ pub enum Program {
 }
 impl Program {
     pub const ALL: [Self; 3] = [Self::Office, Self::Python, Self::PyCharm];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Office => "LibreOffice",
+            Self::Python => "Python",
+            Self::PyCharm => "PyCharm",
+        }
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Action {
@@ -29,6 +37,8 @@ pub enum Event {
     EnvironmentError(bool, String),                         // can repair
     Detected(Program, Vec<String>, Result<String, String>), // installed, latest or error
     Stage(Program, String),
+    Started(Job),
+    WinGetOutput(String),
     Result(Program, Result<String, String>),
     Done,
 }

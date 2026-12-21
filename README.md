@@ -1,4 +1,4 @@
-# KodexEgeInstaller 0.2.3
+# KodexEgeInstaller 0.2.4
 
 Тестовая сборка для Windows 10/11 x64 с доступом к интернету. Скачайте [KodexEgeInstaller.exe](https://github.com/gresaid/KodexEgeInstaller/releases/latest/download/KodexEgeInstaller.exe) и скопируйте его на виртуальную машину. Запускайте из обычной учётной записи. Файл без цифровой подписи, возможен запрос SmartScreen. Для графики нужен совместимый с wgpu видеодрайвер.
 

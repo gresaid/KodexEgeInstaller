@@ -40,20 +40,31 @@ fn scan(repair: bool, emit: &impl Fn(Event)) {
     }
 }
 
-fn execute(job: &Job, emit: &impl Fn(Event)) -> Result<String, Failure> {
+fn execute(
+    job: &Job,
+    cancel: &AtomicBool,
+    emit: &(impl Fn(Event) + Sync),
+) -> Result<String, Failure> {
     let p = job.program;
-    emit(Event::Stage(
-        p,
-        format!("Загрузка и установка {}…", job.version),
-    ));
-    winget::install(job).map_err(Failure::Installer)?;
-    emit(Event::Stage(p, "Проверка результата…".into()));
-    let verified = packages::verify(job);
-    match packages::detect(p) {
-        Ok(installed) => emit(Event::Detected(p, installed, Ok(job.version.clone()))),
-        Err(e) => emit(Event::Detected(p, vec![], Err(e))),
+    emit(Event::Started(job.clone()));
+    let installation = winget::install(
+        job,
+        cancel,
+        |stage| emit(Event::Stage(p, stage.into())),
+        |text| emit(Event::WinGetOutput(text)),
+    )
+    .map_err(Failure::Installer);
+    let result = installation.and_then(|()| {
+        emit(Event::Stage(p, "Проверка результата…".into()));
+        packages::verify(job).map_err(Failure::Verification)
+    });
+    if !matches!(result, Err(Failure::Installer(_))) || cancel.load(Ordering::Acquire) {
+        match packages::detect(p) {
+            Ok(installed) => emit(Event::Detected(p, installed, Ok(job.version.clone()))),
+            Err(e) => emit(Event::Detected(p, vec![], Err(e))),
+        }
     }
-    verified.map_err(Failure::Verification)?;
+    result?;
     Ok(format!("Версия {} установлена и проверена.", job.version))
 }
 
@@ -83,7 +94,9 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
     let flag = cancel.clone();
     std::thread::spawn(move || {
         let emit = |e: Event| {
-            tracing::info!(?e);
+            if !matches!(e, Event::WinGetOutput(_)) {
+                tracing::info!(?e);
+            }
             if events.send(e).is_ok() {
                 ctx.request_repaint();
             }
@@ -92,7 +105,7 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
             match command {
                 Command::Scan => scan(false, &emit),
                 Command::Repair => scan(true, &emit),
-                Command::Run(jobs) => queue(jobs, &flag, &emit, |job| execute(job, &emit)),
+                Command::Run(jobs) => queue(jobs, &flag, &emit, |job| execute(job, &flag, &emit)),
             }
             emit(Event::Done);
         }

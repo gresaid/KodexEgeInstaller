@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 
+use crate::progress::WindowAction;
 use crate::{Action, Command, Event, Job, Program};
 
 struct Card {
@@ -34,11 +35,7 @@ impl Card {
     }
 
     fn name(&self) -> &'static str {
-        match self.program {
-            Program::Office => "LibreOffice",
-            Program::Python => "Python",
-            Program::PyCharm => "PyCharm",
-        }
+        self.program.name()
     }
 
     fn description(&self) -> &'static str {
@@ -85,6 +82,7 @@ pub struct App {
     environment: Option<(bool, String)>,
     notice: Option<String>,
     confirm_repair: bool,
+    progress: Option<crate::progress::Progress>,
 }
 
 fn texture(ctx: &egui::Context, name: &str, data: &[u8]) -> Option<TextureHandle> {
@@ -154,6 +152,7 @@ impl App {
             notice,
             log,
             confirm_repair: false,
+            progress: None,
         }
     }
 
@@ -188,11 +187,29 @@ impl App {
                     }
                 }
                 Event::Stage(program, stage) => {
+                    if self.running
+                        && let Some(progress) = &mut self.progress
+                    {
+                        progress.stage(program, &stage);
+                    }
                     if let Some(card) = self.cards.iter_mut().find(|c| c.program == program) {
                         card.stage = Some(stage);
                     }
                 }
+                Event::Started(job) => {
+                    if let Some(progress) = &mut self.progress {
+                        progress.start(job);
+                    }
+                }
+                Event::WinGetOutput(text) => {
+                    if let Some(progress) = &mut self.progress {
+                        progress.output(text);
+                    }
+                }
                 Event::Result(program, result) => {
+                    if let Some(progress) = &mut self.progress {
+                        progress.result(program, &result);
+                    }
                     if let Some(card) = self.cards.iter_mut().find(|c| c.program == program) {
                         card.stage = None;
                         card.choice = Some(false);
@@ -202,6 +219,15 @@ impl App {
                     self.completed += 1;
                 }
                 Event::Done => {
+                    if self.running
+                        && self.completed == self.total
+                        && self
+                            .progress
+                            .as_ref()
+                            .is_some_and(|progress| progress.succeeded())
+                    {
+                        self.progress = None;
+                    }
                     self.busy = false;
                     self.running = false;
                     for card in &mut self.cards {
@@ -261,7 +287,13 @@ impl App {
             self.busy = false;
             self.running = false;
             self.notice = Some("Фоновая очередь недоступна.".into());
+        } else {
+            self.progress = Some(crate::progress::Progress::new());
         }
+    }
+
+    fn cancel_installation(&mut self) {
+        self.worker.cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -291,7 +323,7 @@ impl App {
         };
         let card_response = ui
             .scope_builder(egui::UiBuilder::new().sense(sense), |ui| {
-                Self::draw_card_contents(ui, card, busy, selectable);
+                Self::draw_card_contents(ui, card, selectable);
             })
             .response;
         if selectable
@@ -304,7 +336,7 @@ impl App {
         }
     }
 
-    fn draw_card_contents(ui: &mut egui::Ui, card: &mut Card, busy: bool, selectable: bool) {
+    fn draw_card_contents(ui: &mut egui::Ui, card: &mut Card, selectable: bool) {
         let selected = card.selected;
         let border = if selected {
             accent()
@@ -418,15 +450,6 @@ impl App {
                                 },
                                 message,
                             );
-                            if !busy
-                                && !warn
-                                && card.can_select()
-                                && (card.installed.is_empty() || card.update_available())
-                                && ui.small_button("Выбрать для повтора").clicked()
-                            {
-                                card.choice = Some(true);
-                                card.selected = true;
-                            }
                         }
                     }
                 }
@@ -514,12 +537,15 @@ impl eframe::App for App {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.running {
-                            if ui.button("Отменить").clicked() {
-                                self.worker.cancel.store(true, Ordering::SeqCst);
-                                self.notice = Some(
-                                "Следующие задачи отменены. Текущая операция завершится штатно."
-                                    .into(),
-                            );
+                            if ui
+                                .add_enabled(
+                                    !self.worker.cancel.load(Ordering::Acquire),
+                                    egui::Button::new("Отменить"),
+                                )
+                                .clicked()
+                                && let Some(progress) = &mut self.progress
+                            {
+                                progress.request_cancel(&ctx);
                             }
                         } else {
                             let selected = self.cards.iter().any(Card::ready_to_run);
@@ -571,6 +597,22 @@ impl eframe::App for App {
         }
         if self.busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        if self.running && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if let Some(progress) = &mut self.progress {
+            match progress.show(
+                &ctx,
+                self.running,
+                self.worker.cancel.load(Ordering::Acquire),
+                self.completed,
+                self.total,
+            ) {
+                WindowAction::None => {}
+                WindowAction::CancelInstallation => self.cancel_installation(),
+                WindowAction::Close => self.progress = None,
+            }
         }
     }
 }

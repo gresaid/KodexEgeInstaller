@@ -1,5 +1,6 @@
 use crate::{Action, Job, Program};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const OFFICE_ID: &str = "TheDocumentFoundation.LibreOffice";
 const PYCHARM_ID: &str = "JetBrains.PyCharm.Community";
@@ -31,12 +32,12 @@ fn output_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-fn failure(output: &Output) -> String {
-    let code = output.status.code().map_or_else(
+fn failure(status: ExitStatus) -> String {
+    let code = status.code().map_or_else(
         || "неизвестен".to_owned(),
         |v| format!("0x{:08X}", v as u32),
     );
-    let detail = match output.status.code().map(|v| v as u32) {
+    let detail = match status.code().map(|v| v as u32) {
         Some(0x8A150011) => "Контрольная сумма не совпала. Установка остановлена.",
         Some(0x80070070 | 112) => "Освободите место на диске и повторите попытку.",
         Some(0x80070BC2 | 3010) => "Требуется перезагрузка Windows. После неё повторите проверку.",
@@ -79,7 +80,10 @@ pub fn check() -> Result<(), (bool, String)> {
     }
     match run(winget().arg("--version")) {
         Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err((true, format!("WinGet не запускается. {}", failure(&o)))),
+        Ok(o) => Err((
+            true,
+            format!("WinGet не запускается. {}", failure(o.status)),
+        )),
         Err(_) => Err((
             true,
             "WinGet отсутствует или не зарегистрирован. Требуется App Installer.".into(),
@@ -93,7 +97,10 @@ pub fn repair() -> Result<(), String> {
     let o =
         run(command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]))?;
     if !o.status.success() {
-        return Err(format!("Восстановление WinGet не удалось. {}", failure(&o)));
+        return Err(format!(
+            "Восстановление WinGet не удалось. {}",
+            failure(o.status)
+        ));
     }
     check().map_err(|(_, message)| message)
 }
@@ -156,7 +163,10 @@ fn show_versions(id: &str) -> Result<Vec<String>, String> {
         "--disable-interactivity",
     ]))?;
     if !o.status.success() {
-        return Err(format!("Не удалось получить версии {id}. {}", failure(&o)));
+        return Err(format!(
+            "Не удалось получить версии {id}. {}",
+            failure(o.status)
+        ));
     }
     Ok(versions_from_show(&output_text(&o)))
 }
@@ -192,7 +202,7 @@ fn compatible(id: &str, version: &str) -> Result<bool, String> {
     } else {
         Err(format!(
             "Не удалось проверить совместимость {id}. {}",
-            failure(&o)
+            failure(o.status)
         ))
     }
 }
@@ -213,7 +223,10 @@ pub fn latest(program: Program) -> Result<String, String> {
                 "--disable-interactivity",
             ]))?;
             if !o.status.success() {
-                return Err(format!("Не удалось найти ветки Python. {}", failure(&o)));
+                return Err(format!(
+                    "Не удалось найти ветки Python. {}",
+                    failure(o.status)
+                ));
             }
             python_ids(&output_text(&o))
         }
@@ -254,19 +267,33 @@ fn package_id(program: Program, version: &str) -> Result<String, String> {
     }
 }
 
-/// Run one package operation. Active installers are allowed to finish normally.
-pub fn install(job: &Job) -> Result<String, String> {
+/// Run one package operation and forward cancellation to WinGet.
+pub fn install(
+    job: &Job,
+    cancel: &AtomicBool,
+    stage: impl Fn(&str),
+    output: impl Fn(String) + Send + Sync,
+) -> Result<(), String> {
+    let run = |cmd: &Command| {
+        if cancel.load(Ordering::Acquire) {
+            return Err("Отменено до запуска WinGet.".into());
+        }
+        crate::console::run(cmd, cancel, &output)
+            .map_err(|err| format!("Ошибка при работе с процессом WinGet: {err}"))
+    };
     let id = package_id(job.program, &job.version)?;
     let reinstall = job.action == Action::Reinstall;
     if reinstall {
         if job.program != Program::Office {
             return Err("Переустановка доступна только для LibreOffice.".into());
         }
+        stage("Проверка доступности установщика LibreOffice…");
         if !compatible(&id, &job.version)? {
             return Err("Установщик целевой версии LibreOffice недоступен.".into());
         }
         tracing::info!(package = %id, "Удаление пакета через WinGet");
-        let output = run(winget().args([
+        stage("Удаление прежней версии LibreOffice…");
+        let status = run(winget().args([
             "uninstall",
             "--id",
             &id,
@@ -277,10 +304,10 @@ pub fn install(job: &Job) -> Result<String, String> {
             "--disable-interactivity",
             "--accept-source-agreements",
         ]))?;
-        if !output.status.success() {
+        if !status.success() {
             return Err(format!(
-                "Не удалось удалить LibreOffice. {}",
-                failure(&output)
+                "Удаление LibreOffice не завершилось. {}",
+                install_failure(status)
             ));
         }
     }
@@ -348,18 +375,27 @@ pub fn install(job: &Job) -> Result<String, String> {
             error
         }
     };
-    let o = run(&mut cmd).map_err(install_error)?;
-    tracing::info!(package=%id,code=?o.status.code(),"WinGet завершён");
-    if o.status.success() {
-        Ok("Установщик завершил работу. Выполняется проверка.".into())
-    } else if o
-        .status
-        .code()
-        .is_some_and(|v| matches!(v as u32, 0x800704C7 | 0x80070642))
-    {
-        Err(install_error("Отменено пользователем или системой.".into()))
+    stage("Загрузка и установка через WinGet…");
+    let status = run(&cmd).map_err(install_error)?;
+    tracing::info!(package=%id,code=?status.code(),"WinGet завершён");
+    if status.success() {
+        Ok(())
     } else {
-        Err(install_error(format!("Ошибка WinGet. {}", failure(&o))))
+        Err(install_error(install_failure(status)))
+    }
+}
+
+fn install_failure(status: ExitStatus) -> String {
+    if status.code() == Some(crate::console::FORCED_CANCELLATION_CODE as i32) {
+        return "WinGet остановлен принудительно.".into();
+    }
+    if status
+        .code()
+        .is_some_and(|v| matches!(v as u32, 0x8A150005 | 0x800704C7 | 0x80070642 | 0xC000013A))
+    {
+        "Отменено пользователем или системой.".into()
+    } else {
+        format!("Ошибка WinGet. {}", failure(status))
     }
 }
 

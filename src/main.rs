@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod app;
+mod console;
 mod model;
 mod packages;
+mod progress;
 mod updates;
 mod winget;
 mod worker;
