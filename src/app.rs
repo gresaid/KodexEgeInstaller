@@ -97,51 +97,6 @@ fn texture(ctx: &egui::Context, name: &str, data: &[u8]) -> Option<TextureHandle
     ))
 }
 
-fn configure_fonts(ctx: &egui::Context) {
-    // Keep repeated glyphs aligned to physical pixels at fractional Windows scales.
-    ctx.all_styles_mut(|style| style.visuals.text_options.subpixel_binning = false);
-    if let Ok(font) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        let mut data = egui::FontData::from_owned(font);
-        if let egui::epaint::text::HintingTarget::Smooth(target) = &mut data.tweak.hinting_target {
-            // Snap vertical stems while keeping grayscale anti-aliasing.
-            target.preserve_linear_metrics = false;
-            target.symmetric_rendering = false;
-        }
-        let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert("Segoe UI".into(), data.into());
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "Segoe UI".into());
-        }
-        ctx.set_fonts(fonts);
-    }
-}
-
-#[test]
-fn repeated_letters_use_one_raster_at_125_percent() {
-    let ctx = egui::Context::default();
-    configure_fonts(&ctx);
-    let mut input = egui::RawInput::default();
-    input
-        .viewports
-        .get_mut(&egui::ViewportId::ROOT)
-        .unwrap()
-        .native_pixels_per_point = Some(1.25);
-    let mut output = ctx.run_ui(input, |ui| {
-        ui.fonts_mut(|fonts| {
-            let line = fonts.layout_no_wrap(
-                "Установка программ".into(),
-                egui::FontId::proportional(13.0),
-                Color32::WHITE,
-            );
-            let mut letters = line.rows[0].glyphs.iter().filter(|g| g.chr == 'а');
-            let first = letters.next().unwrap().uv_rect.min;
-            assert_eq!(letters.next().unwrap().uv_rect.min, first);
-            assert_eq!(letters.next().unwrap().uv_rect.min, first);
-        });
-    });
-    output.textures_delta.clear();
-}
-
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
@@ -157,7 +112,16 @@ impl App {
             ),
         };
         let ctx = &cc.egui_ctx;
-        configure_fonts(ctx);
+        if let Ok(font) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), egui::FontData::from_owned(font).into());
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.insert(0, "Segoe UI".into());
+            }
+            ctx.set_fonts(fonts);
+        }
         ctx.all_styles_mut(|style| {
             style.visuals.widgets.inactive.corner_radius = 8.into();
             style.spacing.item_spacing = egui::vec2(10.0, 8.0);
