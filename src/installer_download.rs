@@ -9,7 +9,7 @@ use std::{
 };
 
 const TDF_STABLE: &str = "https://download.documentfoundation.org/libreoffice/stable/";
-const MIRROR_COUNTRIES: [&str; 5] = ["by", "ru", "de", "it", "se"];
+const MIRROR_COUNTRIES: [&str; 3] = ["by", "ru", "de"];
 
 fn installer_info(show: &str, program: Program) -> Option<(&str, &str)> {
     // WinGet prints the installer URL directly before its SHA-256 in every locale.
@@ -245,9 +245,11 @@ mod tests {
             <li><a href="https://excluded.de/office.msi">Excluded by metadata</a> (us, prio 100)</li>
             <li><a href="http://a.example/office.msi">HTTP</a> (by, prio 100)</li>
             <li><a href="https://b.example/office.msi">B</a> (de, prio 80)</li>
-            <li><a href='https://c.example/office.msi'>C</a> (SE, prio 150)</li>
+            <li><a href='https://c.example/office.msi'>Swedish mirror</a> (SE, prio 150)</li>
             <li><a href="https://b.example/office.msi">Duplicate</a> (de, prio 80)</li>
-            <li><a href="https://d.example/other.msi">Different file</a> (it, prio 100)</li>
+            <li><a href="https://d.example/other.msi">Different file</a> (by, prio 100)</li>
+            <li><a href='https://e.example/office.msi'>Italian mirror</a> (IT, prio 100)</li>
+            <li><a href='https://f.example/office.msi'>Belarusian mirror</a> (BY, prio 100)</li>
             <li><a href="https://origin.example/office.msi">Original URL</a> (ru, prio 100)</li>
             <li><a href="https://unlisted.ru/office.msi">No metadata</a></li>
         "#;
@@ -255,7 +257,7 @@ mod tests {
             mirror_urls(page, "https://origin.example/office.msi"),
             [
                 "https://b.example/office.msi",
-                "https://c.example/office.msi"
+                "https://f.example/office.msi"
             ],
         );
     }
