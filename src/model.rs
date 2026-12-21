@@ -32,9 +32,16 @@ pub enum Command {
     Repair,
     Run(Vec<Job>),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnvironmentIssue {
+    System,
+    WinGetUnavailable,
+    WinGetRepairFailed,
+}
+
 #[derive(Debug)]
 pub enum Event {
-    EnvironmentError(bool, String),                         // can repair
+    EnvironmentError(EnvironmentIssue, String),
     Detected(Program, Vec<String>, Result<String, String>), // installed, latest or error
     Stage(Program, String),
     Started(Job),

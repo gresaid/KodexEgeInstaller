@@ -1,9 +1,40 @@
-use crate::{Action, Job, Program};
+use crate::{Action, EnvironmentIssue, Job, Program};
 use std::process::{Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const OFFICE_ID: &str = "TheDocumentFoundation.LibreOffice";
 const PYCHARM_ID: &str = "JetBrains.PyCharm.Community";
+const REPAIR_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+
+# Capture the error state before running the official commands.
+$before = '$keiPreviousError = $Error[0]'
+$bootstrap = @'
+$progressPreference = 'silentlyContinue'
+Write-Host "Installing WinGet PowerShell module from PSGallery..."
+Install-PackageProvider -Name NuGet -Force | Out-Null
+Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
+Write-Host "Using Repair-WinGetPackageManager cmdlet to bootstrap WinGet..."
+Repair-WinGetPackageManager -AllUsers
+Write-Host "Done."
+'@
+
+$after = @'
+if ($Error[0] -and $Error[0] -ne $keiPreviousError) {
+    [void](Read-Host 'Нажмите Enter, чтобы вернуться к установщику')
+    exit 1
+}
+'@
+
+$script = $before, $bootstrap, $after -join [Environment]::NewLine
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+$shell = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'
+if (!(Test-Path -LiteralPath $shell -PathType Leaf)) {
+    $shell = Join-Path $PSHOME 'powershell.exe'
+}
+$process = Start-Process -FilePath $shell -WorkingDirectory $PSHOME -ArgumentList '-NoLogo', '-EncodedCommand', $encoded -Verb RunAs -WindowStyle Normal -Wait -PassThru
+exit $process.ExitCode
+"#;
 
 fn command(name: &str) -> Command {
     let path = match name {
@@ -53,12 +84,13 @@ fn winget() -> Command {
 }
 
 /// Check the minimum supported OS build and whether WinGet starts.
-pub fn check() -> Result<(), (bool, String)> {
+pub fn check() -> Result<(), (EnvironmentIssue, String)> {
+    let system = EnvironmentIssue::System;
     if !cfg!(windows) {
-        return Err((false, "Поддерживается только Windows 10 и 11 x64.".into()));
+        return Err((system, "Поддерживается только Windows 10 и 11 x64.".into()));
     }
     if std::env::consts::ARCH != "x86_64" {
-        return Err((false, "Требуется Windows x64.".into()));
+        return Err((system, "Требуется Windows x64.".into()));
     }
     let build = run(command("reg.exe").args([
         "query",
@@ -75,34 +107,35 @@ pub fn check() -> Result<(), (bool, String)> {
     });
     match build {
         Some(n) if n >= 17763 => {}
-        Some(_) => return Err((false, "Требуется Windows 10 версии 1809 или новее.".into())),
-        None => return Err((false, "Не удалось определить сборку Windows.".into())),
+        Some(_) => return Err((system, "Требуется Windows 10 версии 1809 или новее.".into())),
+        None => return Err((system, "Не удалось определить сборку Windows.".into())),
     }
+    check_cli().map_err(|message| (EnvironmentIssue::WinGetUnavailable, message))
+}
+
+fn check_cli() -> Result<(), String> {
     match run(winget().arg("--version")) {
         Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err((
-            true,
-            format!("WinGet не запускается. {}", failure(o.status)),
-        )),
-        Err(_) => Err((
-            true,
-            "WinGet отсутствует или не зарегистрирован. Требуется App Installer.".into(),
-        )),
+        Ok(o) => Err(format!("WinGet не запускается. {}", failure(o.status))),
+        Err(_) => Err("WinGet отсутствует или не зарегистрирован.".into()),
     }
 }
 
 /// Invoke Microsoft's repair mechanism after the user consents.
 pub fn repair() -> Result<(), String> {
-    let script = "$ErrorActionPreference='Stop'; Install-Module -Name Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force -AllowClobber; Import-Module Microsoft.WinGet.Client; Repair-WinGetPackageManager -Force";
-    let o =
-        run(command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", script]))?;
-    if !o.status.success() {
-        return Err(format!(
-            "Восстановление WinGet не удалось. {}",
-            failure(o.status)
-        ));
-    }
-    check().map_err(|(_, message)| message)
+    let o = run(command("powershell.exe").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        REPAIR_SCRIPT,
+    ]))?;
+    check_cli().map_err(|message| {
+        if !o.status.success() {
+            tracing::warn!(stderr = %String::from_utf8_lossy(&o.stderr).trim(), "Ошибка восстановления WinGet");
+            return format!("PowerShell завершил восстановление с ошибкой. {message}");
+        }
+        format!("После восстановления WinGet недоступен. {message}")
+    })
 }
 
 fn numeric_version(s: &str) -> Option<Vec<u32>> {

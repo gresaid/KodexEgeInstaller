@@ -72,7 +72,7 @@ impl Progress {
         let now = Instant::now();
         self.download = download_sizes(&text);
         if let Some((done, total, speed)) = text.lines().last().and_then(curl_download) {
-            self.download = (total > 0.0).then_some((done.min(total), total));
+            self.download = Some((if total > 0.0 { done.min(total) } else { done }, total));
             self.sample = None;
             self.speed = Some(speed);
         } else if let Some((done, total)) = self.download {
@@ -164,11 +164,14 @@ impl Progress {
                         }
                     });
                     if running && let Some((done, total)) = self.download {
-                        ui.add(
-                            egui::ProgressBar::new((done / total) as f32)
-                                .desired_width(ui.available_width())
-                                .show_percentage(),
-                        );
+                        ui.label(download_amounts(done, total));
+                        if total > 0.0 {
+                            ui.add(
+                                egui::ProgressBar::new((done / total) as f32)
+                                    .desired_width(ui.available_width())
+                                    .show_percentage(),
+                            );
+                        }
                     }
                     if running {
                         if cancelled {
@@ -228,6 +231,29 @@ impl Progress {
             },
         );
         action
+    }
+}
+
+fn download_amounts(done: f64, total: f64) -> String {
+    fn size(mut bytes: f64) -> String {
+        let mut unit = "Б";
+        for next_unit in ["КБ", "МБ", "ГБ", "ТБ"] {
+            if bytes < 1024.0 {
+                break;
+            }
+            bytes /= 1024.0;
+            unit = next_unit;
+        }
+        let value = format!("{bytes:.1}");
+        let value = value.strip_suffix(".0").unwrap_or(&value).replace('.', ",");
+        format!("{value} {unit}")
+    }
+
+    let done = size(done);
+    if total > 0.0 {
+        format!("Скачано {done} из {}", size(total))
+    } else {
+        format!("Скачано {done} · общий размер неизвестен")
     }
 }
 
@@ -343,6 +369,8 @@ mod tests {
             download_sizes(&progress.output),
             download_sizes("  ██▒  25.0 MB / 34.1 MB")
         );
+        let (done, total) = progress.download.unwrap();
+        assert_eq!(download_amounts(done, total), "Скачано 25 МБ из 34,1 МБ");
 
         progress.output("  ███  34.1 MB / 34.1 MB\nSuccessfully verified installer hash".into());
         assert_eq!(
@@ -368,8 +396,18 @@ mod tests {
             progress.download,
             Some((198.0 * 1_048_576.0, 359.0 * 1_048_576.0))
         );
+        let (done, total) = progress.download.unwrap();
+        assert_eq!(download_amounts(done, total), "Скачано 198 МБ из 359 МБ");
         assert_eq!(progress.speed, Some(910.0 * 1024.0));
         assert!(progress.output.is_empty());
+        progress.output(
+            "  0     0    0  512k    0     0   256k      0 --:--:--  0:00:02 --:--:--  256k".into(),
+        );
+        let (done, total) = progress.download.unwrap();
+        assert_eq!(
+            download_amounts(done, total),
+            "Скачано 512 КБ · общий размер неизвестен"
+        );
         progress.stage(Program::Office, "Проверка SHA-256");
         assert_eq!(progress.download, None);
         assert_eq!(progress.speed, None);

@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use eframe::egui::{self, Color32, RichText, TextureHandle};
 
 use crate::progress::WindowAction;
-use crate::{Action, Command, Event, Job, Program};
+use crate::{Action, Command, EnvironmentIssue, Event, Job, Program};
 
 struct Card {
     program: Program,
@@ -79,7 +79,9 @@ pub struct App {
     running: bool,
     completed: usize,
     total: usize,
-    environment: Option<(bool, String)>,
+    environment: Option<(EnvironmentIssue, String)>,
+    startup_scan: bool,
+    repair_failed: bool,
     notice: Option<String>,
     confirm_repair: bool,
     progress: Option<crate::progress::Progress>,
@@ -149,6 +151,8 @@ impl App {
             completed: 0,
             total: 0,
             environment: None,
+            startup_scan: true,
+            repair_failed: false,
             notice,
             log,
             confirm_repair: false,
@@ -159,13 +163,20 @@ impl App {
     fn events(&mut self) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
-                Event::EnvironmentError(repair, message) => {
-                    self.environment = Some((repair, message));
+                Event::EnvironmentError(issue, message) => {
+                    self.environment = Some((issue, message));
+                    if self.startup_scan && issue == EnvironmentIssue::WinGetUnavailable {
+                        self.confirm_repair = true;
+                    }
+                    if issue == EnvironmentIssue::WinGetRepairFailed {
+                        self.repair_failed = true;
+                    }
                     for card in &mut self.cards {
                         card.stage = None;
                     }
                 }
                 Event::Detected(program, installed, latest) => {
+                    self.repair_failed = false;
                     if let Some(card) = self.cards.iter_mut().find(|c| c.program == program) {
                         card.installed = installed;
                         card.stage = None;
@@ -219,6 +230,7 @@ impl App {
                     self.completed += 1;
                 }
                 Event::Done => {
+                    self.startup_scan = false;
                     if self.running
                         && self.completed == self.total
                         && self
@@ -492,21 +504,23 @@ impl eframe::App for App {
                     });
                 });
                 ui.add_space(14.0);
-                if let Some((repair, message)) = &self.environment {
+                if let Some((issue, message)) = &self.environment {
                     egui::Frame::new()
                         .fill(ui.visuals().faint_bg_color)
                         .corner_radius(10)
                         .inner_margin(12)
                         .show(ui, |ui| {
                             ui.colored_label(Color32::from_rgb(210, 82, 65), message);
-                            ui.horizontal(|ui| {
-                                if *repair && ui.button("Установить WinGet").clicked() {
-                                    self.confirm_repair = true;
-                                }
-                                if ui.button("App Installer").clicked() {
-                                    crate::open_store();
-                                }
-                            });
+                            if *issue != EnvironmentIssue::System {
+                                ui.horizontal(|ui| {
+                                    if ui.button("Восстановить WinGet").clicked() {
+                                        self.confirm_repair = true;
+                                    }
+                                    if self.repair_failed && ui.button("App Installer").clicked() {
+                                        crate::open_store();
+                                    }
+                                });
+                            }
                         });
                     ui.add_space(8.0);
                 }
@@ -578,10 +592,10 @@ impl eframe::App for App {
                 });
             });
         if self.confirm_repair {
-            egui::Modal::new(egui::Id::unique("repair")).show(&ctx, |ui| { ui.set_max_width(360.); ui.heading("Установка WinGet");
-                ui.label("Будет установлен модуль Microsoft.WinGet.Client из PowerShell Gallery и запущено восстановление WinGet. Windows может запросить права администратора.");
+            egui::Modal::new(egui::Id::unique("repair")).show(&ctx, |ui| { ui.set_max_width(360.); ui.heading("Восстановление WinGet");
+                ui.label("Восстановление WinGet откроется в PowerShell. Подтвердите запрос прав администратора Windows.");
                 ui.horizontal(|ui| {
-                    if ui.button("Установить").clicked() {
+                    if !self.busy && ui.button("Восстановить").clicked() {
                         self.confirm_repair = false;
                         self.busy = true;
                         for card in &mut self.cards {card.stage=Some("Восстановление WinGet…".into());}

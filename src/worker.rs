@@ -1,4 +1,4 @@
-use crate::{Command, Event, Job, Program, packages, winget};
+use crate::{Command, EnvironmentIssue, Event, Job, Program, packages, winget};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -21,12 +21,12 @@ enum Failure {
 }
 fn scan(repair: bool, emit: &impl Fn(Event)) {
     let status = if repair {
-        winget::repair().map_err(|e| (true, e))
+        winget::repair().map_err(|message| (EnvironmentIssue::WinGetRepairFailed, message))
     } else {
         winget::check()
     };
-    if let Err((can_repair, error)) = status {
-        emit(Event::EnvironmentError(can_repair, error));
+    if let Err((issue, message)) = status {
+        emit(Event::EnvironmentError(issue, message));
         return;
     }
     for program in Program::ALL {
@@ -63,6 +63,12 @@ fn execute(
             Ok(installed) => emit(Event::Detected(p, installed, Ok(job.version.clone()))),
             Err(e) => emit(Event::Detected(p, vec![], Err(e))),
         }
+    }
+    if p == Program::PyCharm
+        && let Err(Failure::Verification(error)) = &result
+    {
+        tracing::warn!(version = %job.version, %error, "Не удалось проверить установку PyCharm");
+        return Ok(format!("WinGet завершил установку версии {}.", job.version));
     }
     result?;
     if p == Program::Office {

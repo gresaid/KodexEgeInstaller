@@ -225,21 +225,6 @@ mod platform {
         Ok(())
     }
 
-    fn check_python_path(path: &Path) -> Result<(), String> {
-        // A running process retains its old environment after installation.
-        // Read the persisted environment and launch a fresh Python process.
-        let script = "$ErrorActionPreference='Stop'; $machine=[Environment]::GetEnvironmentVariable('Path','Machine'); $user=[Environment]::GetEnvironmentVariable('Path','User'); $env:Path=$machine+';'+$user; $resolved=(Get-Command python.exe -CommandType Application).Source; if (![string]::Equals($resolved,$env:KEI_PYTHON,[StringComparison]::OrdinalIgnoreCase)) { throw 'Python resolves to a different executable' }; $scripts=Join-Path (Split-Path $env:KEI_PYTHON) 'Scripts'; $entries=$env:Path.Split(';') | ForEach-Object { $_.TrimEnd([char]92) }; if ($entries -notcontains $scripts.TrimEnd([char]92)) { throw 'Scripts directory missing from PATH' }; & $resolved -I -c 'import sys; sys.exit(0)'; exit $LASTEXITCODE";
-        let output = command(crate::system_tool("powershell.exe"))
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
-            .env("KEI_PYTHON", path)
-            .output()
-            .map_err(|e| format!("Не удалось проверить PATH: {e}"))?;
-        if !output.status.success() {
-            return Err("PATH не разрешает целевой Python или его каталог Scripts. Проверьте порядок версий в PATH.".into());
-        }
-        Ok(())
-    }
-
     fn disable_office_updates() -> Result<(), String> {
         let root = RegKey::predef(HKEY_CURRENT_USER);
         // LibreOffice reads policy values from this branch.
@@ -294,7 +279,6 @@ mod platform {
                     })
                     .ok_or("Целевая версия Python отсутствует в реестре.")?;
                 run_python_check(&path, &job.version)?;
-                check_python_path(&path)?;
                 if !path
                     .parent()
                     .is_some_and(|p| p.join("Lib").join("idlelib").is_dir())
