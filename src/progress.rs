@@ -68,7 +68,13 @@ impl Progress {
         self.stage(program, message);
     }
 
-    pub fn output(&mut self, text: String) {
+    pub fn output_for(&mut self, program: Program, text: String) {
+        if self.job.as_ref().is_some_and(|job| job.program == program) {
+            self.output(text);
+        }
+    }
+
+    fn output(&mut self, text: String) {
         let now = Instant::now();
         self.download = download_sizes(&text);
         if let Some((done, total, speed)) = text.lines().last().and_then(curl_download) {
@@ -175,7 +181,7 @@ impl Progress {
                     }
                     if running {
                         if cancelled {
-                            ui.label("Останавливаем WinGet…");
+                            ui.label("Останавливаем загрузку и установку…");
                         } else if ui.button("Отменить").clicked() {
                             self.confirm_cancel = true;
                         }
@@ -398,6 +404,9 @@ mod tests {
         );
         let (done, total) = progress.download.unwrap();
         assert_eq!(download_amounts(done, total), "Скачано 198 МБ из 359 МБ");
+        assert_eq!(progress.speed, Some(910.0 * 1024.0));
+        assert!(progress.output.is_empty());
+        progress.output_for(Program::Python, "Вывод фоновой загрузки Python".into());
         assert_eq!(progress.speed, Some(910.0 * 1024.0));
         assert!(progress.output.is_empty());
         progress.output(

@@ -209,12 +209,21 @@ impl App {
                 }
                 Event::Started(job) => {
                     if let Some(progress) = &mut self.progress {
+                        let program = job.program;
                         progress.start(job);
+                        if let Some(stage) = self
+                            .cards
+                            .iter()
+                            .find(|card| card.program == program)
+                            .and_then(|card| card.stage.as_deref())
+                        {
+                            progress.stage(program, stage);
+                        }
                     }
                 }
-                Event::WinGetOutput(text) => {
+                Event::ProcessOutput(program, text) => {
                     if let Some(progress) = &mut self.progress {
-                        progress.output(text);
+                        progress.output_for(program, text);
                     }
                 }
                 Event::Result(program, result) => {

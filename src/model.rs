@@ -45,7 +45,7 @@ pub enum Event {
     Detected(Program, Vec<String>, Result<String, String>), // installed, latest or error
     Stage(Program, String),
     Started(Job),
-    WinGetOutput(String),
+    ProcessOutput(Program, String),
     Result(Program, Result<String, String>),
     Done,
 }

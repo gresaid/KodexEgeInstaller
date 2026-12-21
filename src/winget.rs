@@ -220,7 +220,7 @@ fn show_package(id: &str, version: &str) -> Result<Output, String> {
         "--accept-source-agreements",
         "--disable-interactivity",
     ]);
-    if id.starts_with("Python.") {
+    if id.starts_with("Python.") || id == PYCHARM_ID {
         cmd.args(["--scope", "user"]);
     }
     run(&mut cmd)
@@ -304,6 +304,54 @@ fn package_id(program: Program, version: &str) -> Result<String, String> {
     }
 }
 
+fn run_live(
+    cmd: &Command,
+    cancel: &AtomicBool,
+    output: &(impl Fn(String) + Send + Sync),
+) -> Result<ExitStatus, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("Отменено до запуска процесса.".into());
+    }
+    crate::console::run(cmd, cancel, output)
+        .map_err(|err| format!("Ошибка запуска процесса: {err}"))
+}
+
+pub fn prepare(
+    job: &Job,
+    cancel: &AtomicBool,
+    stage: impl Fn(&str),
+    output: impl Fn(String) + Send + Sync,
+) -> Result<(), String> {
+    let id = package_id(job.program, &job.version)?;
+    if job.action == Action::Reinstall && job.program != Program::Office {
+        return Err("Переустановка доступна только для LibreOffice.".into());
+    }
+    stage("Поиск установщика в WinGet…");
+    let prepared = show_package(&id, &job.version).and_then(|info| {
+        if !info.status.success() {
+            return Err(failure(info.status));
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Загрузка отменена.".into());
+        }
+        crate::installer_download::prepare(&id, job, &output_text(&info), cancel, &stage, &|cmd| {
+            run_live(cmd, cancel, &output)
+        })
+    });
+    if cancel.load(Ordering::Acquire) {
+        return Err("Загрузка отменена.".into());
+    }
+    match prepared {
+        Ok(()) => stage("Скачано. Ожидание установки…"),
+        Err(error) if job.program != Program::Office => {
+            tracing::warn!(package = %id, %error, "WinGet скачает установщик при запуске операции");
+            stage("Ожидание загрузки через WinGet…");
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
 /// Run one package operation and forward cancellation to WinGet.
 pub fn install(
     job: &Job,
@@ -311,44 +359,9 @@ pub fn install(
     stage: impl Fn(&str),
     output: impl Fn(String) + Send + Sync,
 ) -> Result<(), String> {
-    let run = |cmd: &Command| {
-        if cancel.load(Ordering::Acquire) {
-            return Err("Отменено до запуска WinGet.".into());
-        }
-        crate::console::run(cmd, cancel, &output)
-            .map_err(|err| format!("Ошибка при работе с процессом WinGet: {err}"))
-    };
+    let run = |cmd: &Command| run_live(cmd, cancel, &output);
     let id = package_id(job.program, &job.version)?;
     let reinstall = job.action == Action::Reinstall;
-    if reinstall {
-        if job.program != Program::Office {
-            return Err("Переустановка доступна только для LibreOffice.".into());
-        }
-        stage("Проверка доступности установщика LibreOffice…");
-        if !compatible(&id, &job.version)? {
-            return Err("Установщик целевой версии LibreOffice недоступен.".into());
-        }
-    }
-    if job.program == Program::Office {
-        stage("Поиск зеркал LibreOffice…");
-        let prepared = show_package(&id, &job.version).and_then(|info| {
-            if !info.status.success() {
-                return Err(failure(info.status));
-            }
-            crate::office_mirrors::prepare(
-                &id,
-                &job.version,
-                &output_text(&info),
-                cancel,
-                &stage,
-                &run,
-            )
-        });
-        if cancel.load(Ordering::Acquire) {
-            return Err("Загрузка LibreOffice отменена.".into());
-        }
-        prepared?;
-    }
     if reinstall {
         tracing::info!(package = %id, "Удаление пакета через WinGet");
         stage("Удаление прежней версии LibreOffice…");
@@ -436,7 +449,7 @@ pub fn install(
             error
         }
     };
-    stage("Загрузка и установка через WinGet…");
+    stage("Установка через WinGet…");
     let status = run(&cmd).map_err(install_error)?;
     tracing::info!(package=%id,code=?status.code(),"WinGet завершён");
     if status.success() {

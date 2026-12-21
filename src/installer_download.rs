@@ -1,3 +1,4 @@
+use crate::{Job, Program};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -10,15 +11,21 @@ use std::{
 const TDF_STABLE: &str = "https://download.documentfoundation.org/libreoffice/stable/";
 const MIRROR_COUNTRIES: [&str; 5] = ["by", "ru", "de", "it", "se"];
 
-fn installer_info(show: &str) -> Option<(&str, &str)> {
-    let mut values = show
+fn installer_info(show: &str, program: Program) -> Option<(&str, &str)> {
+    // WinGet prints the installer URL directly before its SHA-256 in every locale.
+    let values = show
         .lines()
         .filter_map(|line| line.split_whitespace().last());
-    let url = values.find(|value| {
-        value.starts_with(TDF_STABLE) && value.contains("/win/x86_64/") && value.ends_with(".msi")
+    let (url, hash) = values.clone().zip(values.skip(1)).find(|(url, hash)| {
+        url.starts_with("https://")
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
     })?;
-    let hash = values
-        .find(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    if program == Program::Office
+        && !(url.starts_with(TDF_STABLE) && url.contains("/win/x86_64/") && url.ends_with(".msi"))
+    {
+        return None;
+    }
     Some((url, hash))
 }
 
@@ -70,56 +77,49 @@ fn mirror_urls<'a>(page: &'a str, url: &str) -> Vec<&'a str> {
 
 pub fn prepare(
     id: &str,
-    version: &str,
+    job: &Job,
     show: &str,
     cancel: &AtomicBool,
     stage: &impl Fn(&str),
     run: &impl Fn(&Command) -> Result<ExitStatus, String>,
 ) -> Result<(), String> {
-    let (url, hash) = installer_info(show).ok_or("WinGet не вернул URL и SHA-256 MSI x64.")?;
+    let (url, hash) = installer_info(show, job.program)
+        .ok_or("WinGet не вернул HTTPS-адрес и SHA-256 установщика x64.")?;
     // WinGet looks for a file named by its SHA-256 before downloading from the manifest URL.
     let cache = std::env::temp_dir()
         .join("WinGet")
-        .join(format!("{id}.{version}"));
+        .join(format!("{id}.{}", job.version));
     let installer = cache.join(hash);
     if installer.is_file() {
         return verify_cached_installer(&installer, hash);
     }
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .timeout_global(Some(Duration::from_secs(12)))
-        .build()
-        .into();
-    let page = agent
-        .get(format!("{url}.mirrorlist"))
-        .call()
-        .and_then(|mut response| {
-            response
-                .body_mut()
-                .with_config()
-                .limit(512 * 1024)
-                .read_to_string()
-        })
-        .map_err(|e| format!("Не удалось прочитать список зеркал: {e}"))?;
-
-    let mirrors = mirror_urls(&page, url);
-    if mirrors.is_empty() {
-        return Err(format!(
-            "В списке нет HTTPS-зеркал LibreOffice для стран {}.",
-            MIRROR_COUNTRIES.join(", ")
-        ));
-    }
+    let office = job.program == Program::Office;
+    let page;
+    let urls = if office {
+        stage("Поиск зеркал LibreOffice…");
+        page = mirror_page(url)?;
+        let mirrors = mirror_urls(&page, url);
+        if mirrors.is_empty() {
+            return Err(format!(
+                "В списке нет HTTPS-зеркал LibreOffice для стран {}.",
+                MIRROR_COUNTRIES.join(", ")
+            ));
+        }
+        mirrors
+    } else {
+        vec![url]
+    };
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-    for mirror in mirrors.into_iter().take(3) {
+    for url in urls.into_iter().take(3) {
         if cancel.load(Ordering::Acquire) {
             return Err("Загрузка отменена.".into());
         }
-        let host = mirror["https://".len()..]
+        let host = url["https://".len()..]
             .split('/')
             .next()
             .unwrap_or_default();
-        stage(&format!("Загрузка LibreOffice с {host}…"));
+        stage(&format!("Загрузка {} с {host}…", job.program.name()));
         let file = tempfile::NamedTempFile::new_in(&cache).map_err(|e| e.to_string())?;
         let status = run(Command::new(crate::system_tool("curl.exe"))
             .args([
@@ -128,8 +128,10 @@ pub fn prepare(
                 "--fail",
                 "--location",
                 "--max-redirs",
-                "0",
+                if office { "0" } else { "5" },
                 "--proto",
+                "=https",
+                "--proto-redir",
                 "=https",
                 "--connect-timeout",
                 "8",
@@ -142,17 +144,17 @@ pub fn prepare(
                 "--output",
             ])
             .arg(file.path())
-            .arg(mirror))?;
+            .arg(url))?;
         if !status.success() || cancel.load(Ordering::Acquire) {
             continue;
         }
-        stage("Проверка SHA-256 LibreOffice…");
+        stage(&format!("Проверка SHA-256 {}…", job.program.name()));
         if !hash_matches(file.as_file(), hash).map_err(|e| e.to_string())? {
-            tracing::warn!(
-                host,
-                "SHA-256 файла с зеркала не совпал с манифестом WinGet"
-            );
+            tracing::warn!(host, "SHA-256 установщика не совпал с манифестом WinGet");
             continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err("Загрузка отменена.".into());
         }
         return match file.persist_noclobber(&installer) {
             Ok(_) => Ok(()),
@@ -162,17 +164,39 @@ pub fn prepare(
             Err(e) => Err(e.error.to_string()),
         };
     }
-    Err("Не удалось скачать проверенный MSI LibreOffice с разрешённых зеркал.".into())
+    Err(format!(
+        "Не удалось скачать проверенный установщик {}.",
+        job.program.name()
+    ))
+}
+
+fn mirror_page(url: &str) -> Result<String, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(12)))
+        .build()
+        .into();
+    agent
+        .get(format!("{url}.mirrorlist"))
+        .call()
+        .and_then(|mut response| {
+            response
+                .body_mut()
+                .with_config()
+                .limit(512 * 1024)
+                .read_to_string()
+        })
+        .map_err(|e| format!("Не удалось прочитать список зеркал: {e}"))
 }
 
 fn verify_cached_installer(path: &std::path::Path, hash: &str) -> Result<(), String> {
     let valid = fs::File::open(path)
         .and_then(|file| hash_matches(&file, hash))
-        .map_err(|e| format!("Не удалось проверить MSI в кэше WinGet: {e}"))?;
+        .map_err(|e| format!("Не удалось проверить файл в кэше WinGet: {e}"))?;
     if valid {
         Ok(())
     } else {
-        Err("SHA-256 файла в кэше WinGet не совпадает с манифестом LibreOffice.".into())
+        Err("SHA-256 файла в кэше WinGet не совпадает с манифестом.".into())
     }
 }
 
@@ -205,8 +229,14 @@ mod tests {
         let url = format!("{TDF_STABLE}26.8.3/win/x86_64/LibreOffice_26.8.3_Win_x86-64.msi");
         let hash = "0E6918C273EABBDBBD800EE0DACBBF130A14C13C2E4CEC861B06DD59E015BF94";
         let show = format!("Версия: 26.8.3.1\r\n  URL: {url}\r\n  SHA256: {hash}\r\n");
-        assert_eq!(installer_info(&show), Some((url.as_str(), hash)));
-        assert_eq!(installer_info(&show.replace("x86_64", "aarch64")), None);
+        assert_eq!(
+            installer_info(&show, Program::Office),
+            Some((url.as_str(), hash))
+        );
+        assert_eq!(
+            installer_info(&show.replace("x86_64", "aarch64"), Program::Office),
+            None
+        );
     }
 
     #[test]

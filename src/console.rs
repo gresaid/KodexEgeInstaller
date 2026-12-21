@@ -14,13 +14,14 @@ use windows::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         System::{
             Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON},
-            JobObjects::{CreateJobObjectW, TerminateJobObject},
+            JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
             Threading::{
-                CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-                GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList,
-                LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, STARTF_USESTDHANDLES,
-                STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+                CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
+                EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+                InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread,
+                STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
+                WaitForSingleObject,
             },
         },
     },
@@ -43,6 +44,51 @@ mod tests {
         let status = run(&cmd, &AtomicBool::new(false), |text| tx.send(text).unwrap()).unwrap();
         assert_eq!(status.code(), Some(17));
         assert!(rx.try_iter().any(|text| text.contains("LIVE")));
+    }
+
+    #[test]
+    #[ignore = "requires a registered WinGet MSIX alias"]
+    fn winget_starts_while_its_package_container_is_in_use() {
+        use windows::Win32::System::Threading::{CREATE_NO_WINDOW, STARTUPINFOW};
+
+        let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
+            .join(r"Microsoft\WindowsApps\winget.exe");
+        let program: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut cmd = Command::new(&path);
+        cmd.arg("--version");
+        let mut line = Vec::new();
+        append_argument(&mut line, path.as_os_str());
+        append_argument(&mut line, OsStr::new("--version"));
+        line.push(0);
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        // Keep an instance in the MSIX container without letting it run any commands.
+        let status = unsafe {
+            CreateProcessW(
+                PCWSTR(program.as_ptr()),
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                None,
+                PCWSTR::null(),
+                &startup,
+                &mut process,
+            )
+            .unwrap();
+            let anchor = OwnedHandle::from_raw_handle(process.hProcess.0);
+            let _thread = OwnedHandle::from_raw_handle(process.hThread.0);
+            let status = run(&cmd, &AtomicBool::new(false), |_| {});
+            let anchor = HANDLE(anchor.as_raw_handle());
+            TerminateProcess(anchor, 0).unwrap();
+            assert_eq!(WaitForSingleObject(anchor, 5_000), WAIT_OBJECT_0);
+            status
+        };
+        assert!(status.unwrap().success());
     }
 
     #[test]
@@ -180,12 +226,12 @@ fn run_process(
     // Windows initializes the opaque, pointer-aligned storage in place.
     unsafe {
         let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0);
-        let jobs = [HANDLE(job.as_raw_handle())];
+        let job_handle = HANDLE(job.as_raw_handle());
         let mut size = 0;
-        let _ = InitializeProcThreadAttributeList(None, 2, None, &mut size);
+        let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
         let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
         let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-        InitializeProcThreadAttributeList(Some(list), 2, None, &mut size)?;
+        InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)?;
         let attributes = Attributes {
             list,
             _storage: storage,
@@ -196,16 +242,6 @@ fn run_process(
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
             Some(console.0.0 as *const _),
             size_of::<HPCON>(),
-            None,
-            None,
-        )?;
-        // Add the child before it can spawn any installer or downloader processes.
-        UpdateProcThreadAttribute(
-            attributes.list,
-            0,
-            PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
-            Some(jobs.as_ptr().cast()),
-            size_of_val(&jobs),
             None,
             None,
         )?;
@@ -222,15 +258,30 @@ fn run_process(
             None,
             None,
             false,
-            EXTENDED_STARTUPINFO_PRESENT,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
             None,
             PCWSTR::null(),
             &startup.StartupInfo,
             &mut process,
         )?;
-        let _thread = OwnedHandle::from_raw_handle(process.hThread.0);
+        let thread = OwnedHandle::from_raw_handle(process.hThread.0);
         let handle = OwnedHandle::from_raw_handle(process.hProcess.0);
         let handle = HANDLE(handle.as_raw_handle());
+        // MSIX activation assigns WinGet to its package job during CreateProcessW.
+        // Nest our job afterward, before the child can run or spawn an installer.
+        let started = AssignProcessToJobObject(job_handle, handle).and_then(|()| {
+            if ResumeThread(HANDLE(thread.as_raw_handle())) == u32::MAX {
+                Err(windows::core::Error::from_thread())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = started {
+            if TerminateProcess(handle, FORCED_CANCELLATION_CODE).is_ok() {
+                let _ = WaitForSingleObject(handle, INFINITE);
+            }
+            return Err(error);
+        }
         loop {
             match WaitForSingleObject(handle, 100) {
                 WAIT_OBJECT_0 => break,
@@ -246,7 +297,7 @@ fn run_process(
                         match WaitForSingleObject(handle, grace_ms) {
                             WAIT_OBJECT_0 => {}
                             WAIT_TIMEOUT => {
-                                TerminateJobObject(jobs[0], FORCED_CANCELLATION_CODE)?;
+                                TerminateJobObject(job_handle, FORCED_CANCELLATION_CODE)?;
                                 if WaitForSingleObject(handle, INFINITE) != WAIT_OBJECT_0 {
                                     return Err(windows::core::Error::from_thread());
                                 }

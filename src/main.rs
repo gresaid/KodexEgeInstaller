@@ -1,8 +1,8 @@
 #![windows_subsystem = "windows"]
 mod app;
 mod console;
+mod installer_download;
 mod model;
-mod office_mirrors;
 mod packages;
 mod progress;
 mod updates;

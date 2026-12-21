@@ -14,6 +14,8 @@ pub struct Worker {
 enum Failure {
     #[error("Отменено до запуска установщика.")]
     Cancelled,
+    #[error("Ошибка подготовки установщика. {0}")]
+    Download(String),
     #[error("{0}")]
     Installer(String),
     #[error("Требуется проверка. {0}")]
@@ -46,12 +48,11 @@ fn execute(
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<String, Failure> {
     let p = job.program;
-    emit(Event::Started(job.clone()));
     let installation = winget::install(
         job,
         cancel,
         |stage| emit(Event::Stage(p, stage.into())),
-        |text| emit(Event::WinGetOutput(text)),
+        |text| emit(Event::ProcessOutput(p, text)),
     )
     .map_err(Failure::Installer);
     let result = installation.and_then(|()| {
@@ -84,19 +85,40 @@ fn queue(
     jobs: Vec<Job>,
     cancel: &AtomicBool,
     emit: &impl Fn(Event),
+    prepare: impl Fn(&Job) -> Result<(), Failure> + Send,
     run: impl Fn(&Job) -> Result<String, Failure>,
 ) {
-    for job in jobs {
-        let result = if cancel.load(Ordering::Acquire) {
-            Err(Failure::Cancelled)
-        } else {
-            run(&job)
-        };
-        emit(Event::Result(
-            job.program,
-            result.map_err(|e| e.to_string()),
-        ));
-    }
+    std::thread::scope(|scope| {
+        let (ready, prepared) = mpsc::channel();
+        let download_jobs = &jobs;
+        scope.spawn(move || {
+            for job in download_jobs {
+                let result = if cancel.load(Ordering::Acquire) {
+                    Err(Failure::Cancelled)
+                } else {
+                    prepare(job)
+                };
+                if ready.send(result).is_err() {
+                    break;
+                }
+            }
+        });
+        for job in &jobs {
+            emit(Event::Started(job.clone()));
+            let preparation = prepared
+                .recv()
+                .unwrap_or_else(|error| Err(Failure::Download(error.to_string())));
+            let result = if cancel.load(Ordering::Acquire) {
+                Err(Failure::Cancelled)
+            } else {
+                preparation.and_then(|()| run(job))
+            };
+            emit(Event::Result(
+                job.program,
+                result.map_err(|e| e.to_string()),
+            ));
+        }
+    });
 }
 
 pub fn start(ctx: eframe::egui::Context) -> Worker {
@@ -106,7 +128,7 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
     let flag = cancel.clone();
     std::thread::spawn(move || {
         let emit = |e: Event| {
-            if !matches!(e, Event::WinGetOutput(_)) {
+            if !matches!(e, Event::ProcessOutput(..)) {
                 tracing::info!(?e);
             }
             if events.send(e).is_ok() {
@@ -117,7 +139,22 @@ pub fn start(ctx: eframe::egui::Context) -> Worker {
             match command {
                 Command::Scan => scan(false, &emit),
                 Command::Repair => scan(true, &emit),
-                Command::Run(jobs) => queue(jobs, &flag, &emit, |job| execute(job, &flag, &emit)),
+                Command::Run(jobs) => queue(
+                    jobs,
+                    &flag,
+                    &emit,
+                    |job| {
+                        let program = job.program;
+                        winget::prepare(
+                            job,
+                            &flag,
+                            |stage| emit(Event::Stage(program, stage.into())),
+                            |text| emit(Event::ProcessOutput(program, text)),
+                        )
+                        .map_err(Failure::Download)
+                    },
+                    |job| execute(job, &flag, &emit),
+                ),
             }
             emit(Event::Done);
         }
@@ -143,7 +180,12 @@ mod tests {
             queue(
                 jobs.into(),
                 &cancel,
-                &|_| results.set(results.get() + 1),
+                &|event| {
+                    if matches!(event, Event::Result(..)) {
+                        results.set(results.get() + 1);
+                    }
+                },
+                |_| Ok(()),
                 |_| {
                     count.set(count.get() + 1);
                     cancel.store(stop, Ordering::Release);
@@ -153,5 +195,40 @@ mod tests {
             assert_eq!(count.get(), if stop { 1 } else { Program::ALL.len() });
             assert_eq!(results.get(), Program::ALL.len());
         }
+    }
+
+    #[test]
+    fn downloads_the_next_package_during_installation() {
+        let jobs = [Program::Office, Program::Python].map(|program| Job {
+            program,
+            version: "1.0".into(),
+            action: crate::Action::Install,
+        });
+        let (installing, first_install) = mpsc::channel();
+        let (downloaded, next_download) = mpsc::channel();
+        let timeout = std::time::Duration::from_secs(5);
+        queue(
+            jobs.into(),
+            &AtomicBool::new(false),
+            &|event| {
+                if let Event::Result(_, result) = event {
+                    result.unwrap();
+                }
+            },
+            move |job| {
+                if job.program == Program::Python {
+                    first_install.recv_timeout(timeout).unwrap();
+                    downloaded.send(()).unwrap();
+                }
+                Ok(())
+            },
+            |job| {
+                if job.program == Program::Office {
+                    installing.send(()).unwrap();
+                    next_download.recv_timeout(timeout).unwrap();
+                }
+                Ok("Installed".into())
+            },
+        );
     }
 }
