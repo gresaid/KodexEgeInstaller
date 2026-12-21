@@ -16,6 +16,7 @@ pub struct Progress {
     output: String,
     last_update: Instant,
     sample: Option<(f64, f64, Instant)>,
+    download: Option<(f64, f64)>,
     speed: Option<f64>,
     incomplete: usize,
     confirm_cancel: bool,
@@ -33,6 +34,7 @@ impl Progress {
             output: String::new(),
             last_update: Instant::now(),
             sample: None,
+            download: None,
             speed: None,
             incomplete: 0,
             confirm_cancel: false,
@@ -53,6 +55,7 @@ impl Progress {
             self.stage = stage.into();
             self.last_update = Instant::now();
             self.sample = None;
+            self.download = None;
             self.speed = None;
         }
     }
@@ -67,7 +70,12 @@ impl Progress {
 
     pub fn output(&mut self, text: String) {
         let now = Instant::now();
-        if let Some((done, total)) = download_sizes(&text) {
+        self.download = download_sizes(&text);
+        if let Some((done, total, speed)) = text.lines().last().and_then(curl_download) {
+            self.download = (total > 0.0).then_some((done.min(total), total));
+            self.sample = None;
+            self.speed = Some(speed);
+        } else if let Some((done, total)) = self.download {
             match self.sample {
                 Some((previous, size, time)) if size == total && previous <= done => {
                     let elapsed = now.duration_since(time).as_secs_f64();
@@ -143,15 +151,19 @@ impl Progress {
                         if running {
                             ui.separator();
                             ui.label(format!("Без обновлений: {elapsed} с"));
-                            if let (Some(speed), Some((_, _, sampled))) = (self.speed, self.sample)
-                                && sampled.elapsed() < Duration::from_secs(5)
+                            if let Some(speed) = self.speed
+                                && self.last_update.elapsed() < Duration::from_secs(5)
                             {
                                 ui.separator();
-                                ui.label(format!("≈ {:.1} МБ/с", speed / 1024.0_f64.powi(2)));
+                                if speed >= 1024.0_f64.powi(2) {
+                                    ui.label(format!("≈ {:.1} МБ/с", speed / 1024.0_f64.powi(2)));
+                                } else {
+                                    ui.label(format!("≈ {:.0} КБ/с", speed / 1024.0));
+                                }
                             }
                         }
                     });
-                    if running && let Some((done, total)) = download_sizes(&self.output) {
+                    if running && let Some((done, total)) = self.download {
                         ui.add(
                             egui::ProgressBar::new((done / total) as f32)
                                 .desired_width(ui.available_width())
@@ -171,7 +183,9 @@ impl Progress {
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             if self.output.is_empty() && running {
-                                ui.label("Ожидание вывода WinGet…");
+                                if self.download.is_none() && self.speed.is_none() {
+                                    ui.label("Ожидание вывода установщика…");
+                                }
                             } else {
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&self.output))
@@ -219,6 +233,12 @@ impl Progress {
 
 fn display_output(text: &str) -> String {
     text.lines()
+        .filter(|line| {
+            let line = line.trim_start();
+            !line.starts_with("% Total")
+                && !line.starts_with("Dload  Upload")
+                && curl_download(line).is_none()
+        })
         .map(|line| {
             if line.trim_start().starts_with(is_block) {
                 line.trim_start_matches(|ch: char| is_block(ch) || ch.is_whitespace())
@@ -228,6 +248,53 @@ fn display_output(text: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn curl_download(line: &str) -> Option<(f64, f64, f64)> {
+    // curl's default meter reports total size, downloaded bytes and current download speed.
+    let columns: Vec<_> = line.split_whitespace().collect();
+    let [
+        percent,
+        total,
+        received_percent,
+        received,
+        sent_percent,
+        _,
+        _,
+        _,
+        _,
+        elapsed,
+        _,
+        speed,
+    ] = columns.as_slice()
+    else {
+        return None;
+    };
+    for value in [percent, received_percent, sent_percent] {
+        value.parse::<u64>().ok()?;
+    }
+    if elapsed.bytes().filter(|&byte| byte == b':').count() != 2 && *elapsed != "--:--:--" {
+        return None;
+    }
+    fn size(value: &str) -> Option<f64> {
+        let power = match value.as_bytes().last()?.to_ascii_lowercase() {
+            b'0'..=b'9' => 0,
+            b'k' => 1,
+            b'm' => 2,
+            b'g' => 3,
+            b't' => 4,
+            b'p' => 5,
+            _ => return None,
+        };
+        let digits = if power == 0 {
+            value
+        } else {
+            &value[..value.len() - 1]
+        };
+        let amount = digits.parse::<f64>().ok()?;
+        (amount.is_finite() && amount >= 0.0).then(|| amount * 1024.0_f64.powi(power))
+    }
+    Some((size(received)?, size(total)?, size(speed)?))
 }
 
 fn is_block(ch: char) -> bool {
@@ -283,6 +350,29 @@ mod tests {
             "34.1 MB / 34.1 MB\nSuccessfully verified installer hash"
         );
         assert_eq!(download_sizes(&progress.output), None);
+    }
+
+    #[test]
+    fn displays_curl_progress_and_speed_without_console_meter() {
+        let mut progress = Progress::new();
+        progress.start(Job {
+            program: Program::Office,
+            version: "26.8.3.1".into(),
+            action: crate::Action::Install,
+        });
+        progress.output(
+            "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n                                 Dload  Upload   Total   Spent    Left  Speed\n 55  359M   55  198M    0     0  800k      0  0:07:39  0:04:13  0:03:26  910k"
+                .into(),
+        );
+        assert_eq!(
+            progress.download,
+            Some((198.0 * 1_048_576.0, 359.0 * 1_048_576.0))
+        );
+        assert_eq!(progress.speed, Some(910.0 * 1024.0));
+        assert!(progress.output.is_empty());
+        progress.stage(Program::Office, "Проверка SHA-256");
+        assert_eq!(progress.download, None);
+        assert_eq!(progress.speed, None);
     }
 
     #[test]

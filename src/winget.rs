@@ -171,7 +171,7 @@ fn show_versions(id: &str) -> Result<Vec<String>, String> {
     Ok(versions_from_show(&output_text(&o)))
 }
 
-fn compatible(id: &str, version: &str) -> Result<bool, String> {
+fn show_package(id: &str, version: &str) -> Result<Output, String> {
     let mut cmd = winget();
     cmd.args([
         "show",
@@ -190,7 +190,11 @@ fn compatible(id: &str, version: &str) -> Result<bool, String> {
     if id.starts_with("Python.") {
         cmd.args(["--scope", "user"]);
     }
-    let o = run(&mut cmd)?;
+    run(&mut cmd)
+}
+
+fn compatible(id: &str, version: &str) -> Result<bool, String> {
+    let o = show_package(id, version)?;
     if o.status.success() {
         Ok(true)
     } else if o
@@ -291,6 +295,28 @@ pub fn install(
         if !compatible(&id, &job.version)? {
             return Err("Установщик целевой версии LibreOffice недоступен.".into());
         }
+    }
+    if job.program == Program::Office {
+        stage("Поиск зеркал LibreOffice…");
+        let prepared = show_package(&id, &job.version).and_then(|info| {
+            if !info.status.success() {
+                return Err(failure(info.status));
+            }
+            crate::office_mirrors::prepare(
+                &id,
+                &job.version,
+                &output_text(&info),
+                cancel,
+                &stage,
+                &run,
+            )
+        });
+        if cancel.load(Ordering::Acquire) {
+            return Err("Загрузка LibreOffice отменена.".into());
+        }
+        prepared?;
+    }
+    if reinstall {
         tracing::info!(package = %id, "Удаление пакета через WinGet");
         stage("Удаление прежней версии LibreOffice…");
         let status = run(winget().args([
@@ -341,6 +367,8 @@ pub fn install(
                 concat!(
                     "ISCHECKFORPRODUCTUPDATES=0 CREATEDESKTOPLINK=0 REBOOT=ReallySuppress ",
                     "SELECT_WORD=1 SELECT_EXCEL=1 ",
+                    // REMOVE alone leaves the main features unselected on a clean install.
+                    "ADDLOCAL=ALL ",
                     "REMOVE=gm_p_Impress,gm_p_Draw,gm_p_Base,gm_p_Math",
                 ),
             ]);

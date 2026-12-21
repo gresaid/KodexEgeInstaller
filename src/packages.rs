@@ -156,7 +156,8 @@ mod platform {
     pub fn detect(program: Program) -> Result<Vec<String>, String> {
         let entries = match program {
             Program::Python => python_installations()?,
-            Program::Office | Program::PyCharm => registered_installations(program)?,
+            Program::Office => office_installations()?,
+            Program::PyCharm => registered_installations(program)?,
         };
         let versions: BTreeSet<_> = entries.into_iter().map(|(v, _)| v).collect();
         Ok(versions.into_iter().collect())
@@ -167,6 +168,51 @@ mod platform {
             || actual
                 .strip_prefix(expected)
                 .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    fn office_installations() -> Result<Vec<(String, PathBuf)>, String> {
+        let registrations = registered_installations(Program::Office);
+        let mut dirs: BTreeSet<_> = registrations
+            .iter()
+            .flatten()
+            .map(|(_, dir)| dir)
+            .filter(|dir| dir.is_absolute())
+            .cloned()
+            .collect();
+        dirs.extend(
+            ["ProgramFiles", "ProgramFiles(x86)"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(|root| PathBuf::from(root).join("LibreOffice").join("program")),
+        );
+
+        let mut installed = Vec::new();
+        for dir in dirs {
+            let executable = dir.join("soffice.exe");
+            if !executable.is_file() {
+                continue;
+            }
+            let output = command(crate::system_tool("powershell.exe"))
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Diagnostics.FileVersionInfo]::GetVersionInfo($env:KEI_OFFICE).ProductVersion",
+                ])
+                .env("KEI_OFFICE", &executable)
+                .output()
+                .map_err(|e| format!("Не удалось прочитать версию LibreOffice: {e}"))?;
+            if !output.status.success() {
+                return Err("Не удалось прочитать версию установленного LibreOffice.".into());
+            }
+            let version = numeric_version(&String::from_utf8_lossy(&output.stdout))
+                .ok_or("В файле soffice.exe отсутствует номер версии LibreOffice.")?;
+            installed.push((version, dir));
+        }
+        if installed.is_empty() {
+            registrations?;
+        }
+        Ok(installed)
     }
 
     fn run_python_check(path: &Path, expected: &str) -> Result<(), String> {
@@ -258,25 +304,12 @@ mod platform {
                 Ok(())
             }
             Program::Office => {
-                let (_, registered) = registered_installations(job.program)?
-                    .into_iter()
-                    .find(|(v, _)| matches_version(v, &job.version))
-                    .ok_or("Целевая версия LibreOffice отсутствует в реестре.")?;
-                let dir = if registered.is_absolute() && registered.join("soffice.exe").is_file() {
-                    registered
-                } else {
-                    ["ProgramFiles", "ProgramFiles(x86)"]
-                        .into_iter()
-                        .filter_map(std::env::var_os)
-                        .map(|p| PathBuf::from(p).join("LibreOffice").join("program"))
-                        .find(|p| p.join("soffice.exe").is_file())
-                        .ok_or("Каталог LibreOffice не найден.")?
-                };
+                let installed = office_installations()?;
+                let dir = office_target(&installed, &job.version)?;
                 let policy = disable_office_updates();
-                let shortcuts = create_shortcuts(&dir);
+                let shortcuts = create_shortcuts(dir);
                 policy?;
-                shortcuts?;
-                Err("Writer и Calc найдены, политика обновлений записана. Для подтверждения отключения обновлений требуется проверка после перезапуска LibreOffice.".into())
+                shortcuts
             }
             Program::PyCharm => {
                 let installed =
@@ -293,6 +326,36 @@ mod platform {
                     Err("Не удалось подтвердить установку целевой версии PyCharm Community.".into())
                 }
             }
+        }
+    }
+
+    fn office_target<'a>(
+        installed: &'a [(String, PathBuf)],
+        version: &str,
+    ) -> Result<&'a Path, String> {
+        installed.iter().find(|(found, _)| matches_version(found, version))
+            .map(|(_, dir)| dir.as_path())
+            .ok_or_else(|| {
+                if installed.is_empty() {
+                    "WinGet сообщил об успехе, но файлы LibreOffice не найдены. Подробности в журнале WinGet.".into()
+                } else {
+                    let found = installed.iter().map(|(version, _)| version.as_str()).collect::<Vec<_>>().join(", ");
+                    format!("Требуется версия LibreOffice {version}. По файлам найдены версии {found}.")
+                }
+            })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn confirms_the_executable_version_and_rejects_an_old_installation() {
+            let dir = PathBuf::from(r"C:\Program Files\LibreOffice\program");
+            let installed = [("26.8.3.1".into(), dir.clone())];
+            assert_eq!(office_target(&installed, "26.8.3.1"), Ok(dir.as_path()));
+            assert!(office_target(&installed, "26.8.2.1").is_err());
+            assert!(office_target(&[], "26.8.3.1").is_err());
         }
     }
 }

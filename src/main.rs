@@ -2,6 +2,7 @@
 mod app;
 mod console;
 mod model;
+mod office_mirrors;
 mod packages;
 mod progress;
 mod updates;

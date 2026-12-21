@@ -65,6 +65,12 @@ fn execute(
         }
     }
     result?;
+    if p == Program::Office {
+        return Ok(format!(
+            "Версия {} установлена. Writer и Calc найдены, ярлыки проверены, политика обновлений записана.",
+            job.version
+        ));
+    }
     Ok(format!("Версия {} установлена и проверена.", job.version))
 }
 
